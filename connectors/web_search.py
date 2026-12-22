@@ -1,11 +1,22 @@
-import json
+import html
+import re
 import requests
 from typing import Any, Dict, Optional
 from connectors.base import BaseConnector
-from security.secrets import get_secret
+from security.guardrails import wrap_untrusted
+from security.secrets import get_first_secret, get_secret
 from utils.logger import get_logger
+from utils.net import fetch_public_text
 
 logger = get_logger("connectors.web_search")
+
+
+def _html_to_text(page: str) -> str:
+    """Strips markup, including a tag left open at the end of the document."""
+    page = re.sub(r"<(script|style)\b[^>]*>.*?(?:</\1\s*>|\Z)", " ", page, flags=re.DOTALL | re.IGNORECASE)
+    page = re.sub(r"<!--.*?(?:-->|\Z)", " ", page, flags=re.DOTALL)
+    page = re.sub(r"</?[a-zA-Z!][^>]*(?:>|\Z)", " ", page)
+    return re.sub(r"\s+", " ", html.unescape(page)).strip()
 
 
 class WebSearchConnector(BaseConnector):
@@ -19,7 +30,7 @@ class WebSearchConnector(BaseConnector):
 
     API Keys (set as environment variables):
       SERPER_API_KEY      — https://serper.dev  (free, sign up for key)
-      ALPHA_VANTAGE_KEY   — https://alphavantage.co (free, sign up for key)
+      ALPHAVANTAGE_API_KEY — https://alphavantage.co (free, sign up for key)
 
     Both connectors fall back to mock data if no key is set, so you can
     develop and test without credentials.
@@ -33,12 +44,12 @@ class WebSearchConnector(BaseConnector):
     def authenticate(self) -> None:
         self.serper_key = self.config.get("serper_api_key") or get_secret("SERPER_API_KEY")
         self.alpha_vantage_key = (
-            self.config.get("alpha_vantage_key") or get_secret("ALPHA_VANTAGE_KEY")
+            self.config.get("alpha_vantage_key") or get_first_secret("ALPHAVANTAGE_API_KEY", "ALPHA_VANTAGE_KEY")
         )
         if not self.serper_key:
             logger.warning("No SERPER_API_KEY found — web_search.search will return mock results.")
         if not self.alpha_vantage_key:
-            logger.warning("No ALPHA_VANTAGE_KEY found — web_search.get_stock will return mock data.")
+            logger.warning("No ALPHAVANTAGE_API_KEY found — web_search.get_stock will return mock data.")
 
     # ──────────────────────────────────────────────────────────────────────────
     # Tool 1 — web_search.search
@@ -101,7 +112,7 @@ class WebSearchConnector(BaseConnector):
             if answer:
                 output_lines.insert(1, f"Direct Answer: {answer.get('answer') or answer.get('snippet', '')}\n")
 
-            return "\n".join(output_lines)
+            return wrap_untrusted("\n".join(output_lines), "web search results")
 
         except Exception as e:
             logger.error(f"Serper search failed: {e}")
@@ -178,8 +189,9 @@ class WebSearchConnector(BaseConnector):
             )
 
         except Exception as e:
-            logger.error(f"Alpha Vantage stock fetch failed for {symbol}: {e}")
-            return f"Stock data fetch failed for '{symbol}': {e}"
+            # The exception text can contain the request URL, which holds the API key
+            logger.error(f"Alpha Vantage stock fetch failed for {symbol}: {type(e).__name__}")
+            return f"Stock data fetch failed for '{symbol}': {type(e).__name__}"
 
     # ──────────────────────────────────────────────────────────────────────────
     # Tool 3 — web_search.scrape_page
@@ -199,23 +211,12 @@ class WebSearchConnector(BaseConnector):
                     "Chrome/120.0.0.0 Safari/537.36"
                 )
             }
-            response = requests.get(url, headers=headers, timeout=12)
-            response.raise_for_status()
-
-            # Strip HTML tags with a simple regex approach (no extra deps needed)
-            import re
-            text = response.text
-            # Remove scripts and styles
-            text = re.sub(r"<(script|style)[^>]*>.*?</(script|style)>", " ", text, flags=re.DOTALL | re.IGNORECASE)
-            # Remove all remaining tags
-            text = re.sub(r"<[^>]+>", " ", text)
-            # Collapse whitespace
-            text = re.sub(r"\s+", " ", text).strip()
-
+            text = _html_to_text(fetch_public_text(url, headers=headers))
+            max_chars = max(1, min(max_chars, 20000))
             if len(text) > max_chars:
                 text = text[:max_chars] + f"\n\n[... truncated at {max_chars} chars]"
 
-            return f"Content from {url}:\n\n{text}"
+            return f"Content from {url}:\n\n" + wrap_untrusted(text, url)
 
         except Exception as e:
             logger.error(f"scrape_page failed for {url}: {e}")

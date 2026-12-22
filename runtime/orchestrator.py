@@ -1,7 +1,7 @@
 import os
 import yaml
+import re
 import time
-import inspect
 from uuid import uuid4
 from datetime import datetime
 from typing import Any, Dict, List, Tuple, Optional
@@ -12,14 +12,15 @@ from runtime.llm_router import get_llm
 from runtime.task_graph import resolve_execution_batches
 from memory.knowledge import KnowledgeMemory, KNOWLEDGE_COLLECTION_ID
 from monitoring.tracer import StepEvent, publish_step_event
-from dataclasses import dataclass, asdict, field
-from security.rbac import check_permission
-from security.guardrails import validate_and_sanitize_input, enforce_tool_guardrail, sanitize_output
+from dataclasses import dataclass, field
+from security.guardrails import validate_and_sanitize_input, sanitize_output, wrap_untrusted
+from security.secrets import configure_backend
 from utils.cost import count_tokens, calculate_step_cost
 from utils.config import load_settings
 from utils.logger import get_logger
 
 # Import Connectors mapping
+from connectors.base import ToolContext
 from connectors.jira import JiraConnector
 from connectors.servicenow import ServiceNowConnector
 from connectors.sap import SapConnector
@@ -54,10 +55,12 @@ class RunResult:
     elapsed_seconds: float = 0.0
     status: str = "completed"  # completed | failed | stopped
 
-def resolve_agent_tools(tool_names: List[str], crew_id: str, config_dir: str, agent_role: Optional[str] = None) -> List[Any]:
+def resolve_agent_tools(tool_names: List[str], context: ToolContext) -> List[Any]:
     """
     Translates string representations of tools in agents.yaml into live CrewAI BaseTool configurations.
+    The context tells each tool whose permissions apply and which run it belongs to.
     """
+    config_dir = context.config_dir
     resolved_tools = []
     connectors_cache: Dict[str, Any] = {}
     settings = load_settings(config_dir)
@@ -119,11 +122,21 @@ def resolve_agent_tools(tool_names: List[str], crew_id: str, config_dir: str, ag
                 logger.warning(f"Could not map tool name '{tool_str}' to any active connector.")
                 
     for tool in resolved_tools:
-        try:
-            tool.agent_role = agent_role
-        except Exception:
-            pass
+        tool.context = context
     return resolved_tools
+
+def fill_task_outputs(description: str, task_outputs: Dict[str, str]) -> str:
+    """
+    Replaces {task_name} with that task's output, marked as untrusted data.
+    Any other braces, such as JSON examples, are left alone.
+    """
+    def replace(match: "re.Match") -> str:
+        key = match.group(1)
+        if key not in task_outputs:
+            return match.group(0)
+        return wrap_untrusted(task_outputs[key], f"output of task '{key}'")
+
+    return re.sub(r"\{([\w-]+)\}", replace, description)
 
 class CrewOrchestrator:
     """
@@ -134,323 +147,227 @@ class CrewOrchestrator:
     def __init__(self, config_dir: str = "."):
         self.config_dir = config_dir
         self.settings = load_settings(config_dir)
+        configure_backend(self.settings.secrets_backend)
         self.run_id = str(uuid4())
         self.crew_name = os.path.basename(os.path.abspath(config_dir)) or "No-Code Agent Crew"
-        self.current_task_ref = {"current_task": "Init"}
         self.captured_steps: List[StepEvent] = []
 
-    def _build_step_callback(self) -> Any:
-        run_id = self.run_id
-        crew_name = self.crew_name
-        task_ref = self.current_task_ref
-        captured_list = self.captured_steps
+    def _build_callbacks(self, task_ref: Dict[str, str]) -> Tuple[Any, Any]:
+        """
+        Returns the (step, task) callbacks that record an agent's thoughts and
+        each task's result. Tool calls are recorded by the tools themselves
+        (connectors.base.run_guarded). CrewAI calls the step callback for tool
+        steps or final answers depending on the model, so results are taken from
+        the task callback, which always runs exactly once per task.
+        """
+        last_step = {"time": time.monotonic()}
 
-        def step_callback(step_output: Any) -> None:
-            # 1. Parse tool actions
-            tool_called = "None"
-            tool_input = {}
-            tool_output_val = ""
-            
-            if hasattr(step_output, "tool"):
-                tool_called = getattr(step_output, "tool")
-                tool_input = getattr(step_output, "tool_input", {})
-                tool_output_val = getattr(step_output, "log", "")
-            elif isinstance(step_output, tuple) and len(step_output) > 0:
-                action = step_output[0]
-                if hasattr(action, "tool"):
-                    tool_called = getattr(action, "tool")
-                    tool_input = getattr(action, "tool_input", {})
-                if len(step_output) > 1:
-                    tool_output_val = str(step_output[1])
-            elif hasattr(step_output, "output"):
-                tool_output_val = getattr(step_output, "output", "")
+        def record(text: str, read: str, status: str) -> None:
+            now = time.monotonic()
+            latency_ms = int((now - last_step["time"]) * 1000)
+            last_step["time"] = now
 
-            # 2. Trace agent identity
-            agent_role = "unknown"
-            for frame_info in inspect.stack():
-                f_self = frame_info.frame.f_locals.get("self")
-                if f_self:
-                    if f_self.__class__.__name__ == "Agent":
-                        agent_role = getattr(f_self, "role", "unknown")
-                        break
-                    elif f_self.__class__.__name__ == "AgentExecutor" and hasattr(f_self, "agent"):
-                        agent_role = getattr(f_self.agent, "role", "unknown")
-                        break
-
-            # 3. Accurate token & cost metrics calculation
-            from utils.cost import calculate_step_cost
-            try:
-                import tiktoken
-                enc = tiktoken.get_encoding("cl100k_base")
-                tokens_in_est = len(enc.encode(str(tool_input)))
-                tokens_out_est = len(enc.encode(str(tool_output_val)))
-            except Exception:
-                tokens_in_est = max(1, len(str(tool_input)) // 4)
-                tokens_out_est = max(1, len(str(tool_output_val)) // 4)
-
-            model_name = self.settings.default_llm if hasattr(self, "settings") and self.settings else "azure/gpt-4o"
-            cost = calculate_step_cost(tokens_in_est, tokens_out_est, model_name)
-
+            tokens_in = count_tokens(read)
+            tokens_out = count_tokens(text)
             event = StepEvent(
-                run_id=run_id,
+                run_id=self.run_id,
                 timestamp=datetime.now(),
-                agent_name=agent_role,
+                agent_name=task_ref.get("agent_role", "unknown"),
                 task=task_ref.get("current_task", "unknown"),
-                tool_called=tool_called,
-                tool_input=tool_input,
-                tool_output=tool_output_val,
-                tokens_in=tokens_in_est,
-                tokens_out=tokens_out_est,
-                cost_usd=cost,
-                latency_ms=150,
-                status="thinking" if tool_called == "None" else "tool_call"
+                tool_called="None",
+                tool_input={},
+                tool_output=text,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cost_usd=calculate_step_cost(tokens_in, tokens_out, self.settings.default_llm),
+                latency_ms=latency_ms,
+                status=status,
             )
-            captured_list.append(event)
+            self.captured_steps.append(event)
             publish_step_event(event)
 
-        return step_callback
+        def on_step(step: Any) -> None:
+            if hasattr(step, "tool"):
+                record(str(getattr(step, "thought", "") or ""), str(getattr(step, "tool_input", "")), "thinking")
+
+        def on_task_done(output: Any) -> None:
+            record(str(output.raw), str(output.description), "done")
+
+        return on_step, on_task_done
+
+    def _publish_lifecycle(self, task: str, output: str, status: str, latency_ms: int = 0) -> None:
+        publish_step_event(StepEvent(
+            run_id=self.run_id,
+            timestamp=datetime.now(),
+            agent_name="Orchestrator",
+            task=task,
+            tool_called="None",
+            tool_input={},
+            tool_output=output,
+            tokens_in=sum(e.tokens_in for e in self.captured_steps),
+            tokens_out=sum(e.tokens_out for e in self.captured_steps),
+            cost_usd=sum(e.cost_usd for e in self.captured_steps),
+            latency_ms=latency_ms,
+            status=status,
+        ), crew_name=self.crew_name)
 
     def run_crew(self) -> RunResult:
         """
-        Loads config settings, initializes resources, executes tasks, and resolves graph batches.
+        Runs the crew. Every run that starts is also recorded as finished,
+        including runs that fail while loading their configuration.
         """
-        start_time = time.time()
-        
-        # Broadcast initiation
-        start_event = StepEvent(
-            run_id=self.run_id,
-            timestamp=datetime.now(),
-            agent_name="Orchestrator",
-            task="Orchestration Initializing",
-            tool_called="None",
-            tool_input={},
-            tool_output=f"Starting Run {self.run_id} on crew '{self.crew_name}'",
-            tokens_in=0,
-            tokens_out=0,
-            cost_usd=0.0,
-            latency_ms=0,
-            status="thinking"
+        start_time = time.monotonic()
+        self._publish_lifecycle(
+            "Orchestration Initializing",
+            f"Starting Run {self.run_id} on crew '{self.crew_name}'",
+            "thinking",
         )
-        publish_step_event(start_event)
-        
-        # Load Yaml targets
-        agents_yaml_path = os.path.join(self.config_dir, "agents.yaml")
-        tasks_yaml_path = os.path.join(self.config_dir, "tasks.yaml")
-        
-        if not os.path.exists(agents_yaml_path) or not os.path.exists(tasks_yaml_path):
-            err_msg = f"Orchestrator config loading error: agents.yaml or tasks.yaml not found in directory: {self.config_dir}"
-            logger.error(err_msg)
-            fail_result = RunResult(
-                run_id=self.run_id,
-                crew_name=self.crew_name,
-                final_output=err_msg,
-                status="failed"
-            )
-            return fail_result
 
+        status = "failed"
+        output = "Execution stopped before it finished."
         try:
-            with open(agents_yaml_path, "r", encoding="utf-8") as f:
-                agents_data = yaml.safe_load(f) or {}
-            with open(tasks_yaml_path, "r", encoding="utf-8") as f:
-                tasks_data = yaml.safe_load(f) or {}
+            output = self._execute()
+            status = "completed"
         except Exception as e:
-            err_msg = f"Yaml parsing syntax error: {str(e)}"
-            logger.error(err_msg)
-            return RunResult(self.run_id, self.crew_name, err_msg, status="failed")
+            logger.error(f"Execution crashed during Crew execution: {e}")
+            output = f"Execution Failure: {e}"
+        finally:
+            # Also reached on Ctrl-C, so the run is not left as "running"
+            output = sanitize_output(output)
+            elapsed = time.monotonic() - start_time
+            self._publish_lifecycle("Orchestration Finished", output, status, int(elapsed * 1000))
 
-        # 1. Compile agent configs — for sequential/hierarchical we build instances
-        #    upfront; for parallel we store the config and build fresh instances
-        #    per task to avoid "Executor already running" errors in CrewAI 1.15+
-        #    (an Agent instance cannot be shared across concurrent Crew.kickoff calls).
-        agent_configs: Dict[str, Dict[str, Any]] = {}
-        agent_instances: Dict[str, Agent] = {}
-
-        for agent_key, info in agents_data.items():
-            llm_model = info.get("llm") or self.settings.default_llm
-            tool_strings = info.get("tools") or []
-            # Store raw config for later use in parallel mode
-            agent_configs[agent_key] = {
-                "llm_model": llm_model,
-                "tool_strings": tool_strings,
-                "role": info.get("role", "Assistant"),
-                "goal": info.get("goal", "Support operations"),
-                "backstory": info.get("backstory", ""),
-            }
-
-        def _make_agent(agent_key: str) -> Agent:
-            """Creates a brand-new Agent instance from stored config."""
-            cfg = agent_configs[agent_key]
-            llm_obj = get_llm(cfg["llm_model"])
-            resolved_tools = resolve_agent_tools(cfg["tool_strings"], self.run_id, self.config_dir, cfg["role"])
-            return Agent(
-                role=cfg["role"],
-                goal=cfg["goal"],
-                backstory=cfg["backstory"],
-                llm=llm_obj,
-                tools=resolved_tools,
-                verbose=True,
-                allow_delegation=False,
-            )
-
-        # Pre-build instances for sequential/hierarchical (reuse is fine there)
-        process_mode = self.settings.process.lower()
-        if process_mode != "parallel":
-            for agent_key in agent_configs:
-                agent_instances[agent_key] = _make_agent(agent_key)
-        step_callback_fn = self._build_step_callback()
-        
-        final_output_str = ""
-        run_status = "completed"
-
-        try:
-            if process_mode == "parallel":
-                # Resolve batch execution DAG
-                batches = resolve_execution_batches(tasks_data)
-                
-                # We retain outputs of previous tasks to inject as inputs for dependent tasks
-                task_outputs: Dict[str, str] = {}
-                
-                for idx, batch in enumerate(batches):
-                    self.current_task_ref["current_task"] = f"Executing Batch {idx + 1}"
-                    
-                    def run_single_task(task_key: str) -> Tuple[str, str]:
-                        t_info = tasks_data[task_key]
-                        agent_key = t_info.get("agent")
-
-                        if agent_key not in agent_configs:
-                            raise ValueError(f"Agent '{agent_key}' declared in task '{task_key}' does not exist.")
-
-                        # Create a FRESH agent instance for every parallel task.
-                        # CrewAI 1.15+ raises "Executor is already running" if the
-                        # same Agent object is used in two concurrent Crew.kickoff calls.
-                        fresh_agent = _make_agent(agent_key)
-
-                        # Build description — substitute prior task outputs if referenced
-                        description_str = t_info.get("description", "")
-                        try:
-                            description_str = description_str.format(**task_outputs)
-                        except KeyError:
-                            pass  # placeholders referencing not-yet-run tasks — leave as-is
-
-                        # Apply Input Guardrails (Injection check & PII redaction)
-                        is_safe, sanitized_desc, warning_msg = validate_and_sanitize_input(description_str)
-                        if not is_safe:
-                            raise ValueError(f"Task '{task_key}' blocked by Input Guardrail: {warning_msg}")
-
-                        task_obj = Task(
-                            description=sanitized_desc,
-                            expected_output=t_info.get("expected_output", "Success"),
-                            agent=fresh_agent,
-                        )
-
-                        logger.info(f"Kicking off parallel Task: {task_key}")
-
-                        mini_crew = Crew(
-                            agents=[fresh_agent],
-                            tasks=[task_obj],
-                            step_callback=step_callback_fn,
-                            verbose=True,
-                        )
-                        result = mini_crew.kickoff()
-                        res_str = getattr(result, "raw", str(result))
-                        return task_key, res_str
-
-                    # Execute batch concurrent threads
-                    if len(batch) > 1:
-                        with ThreadPoolExecutor(max_workers=len(batch)) as executor:
-                            futures = [executor.submit(run_single_task, t_key) for t_key in batch]
-                            for fut in futures:
-                                t_key, res = fut.result()
-                                task_outputs[t_key] = res
-                    else:
-                        t_key, res = run_single_task(batch[0])
-                        task_outputs[t_key] = res
-                
-                # Final task output is mapped
-                final_output_str = list(task_outputs.values())[-1] if task_outputs else "No tasks executed."
-
-            else:
-                # Sequential / Hierarchical Execution
-                # Compile Tasks in sequential order matching definition
-                tasks_list: List[Task] = []
-                for t_key, t_info in tasks_data.items():
-                    agent_key = t_info.get("agent")
-                    agent_obj = agent_instances.get(agent_key)
-                    if not agent_obj:
-                        raise ValueError(f"Agent '{agent_key}' declared in task '{t_key}' does not exist.")
-                    
-                    raw_desc = t_info.get("description", "")
-                    is_safe, sanitized_desc, warning_msg = validate_and_sanitize_input(raw_desc)
-                    if not is_safe:
-                        raise ValueError(f"Task '{t_key}' blocked by Input Guardrail: {warning_msg}")
-
-                    task_obj = Task(
-                        description=sanitized_desc,
-                        expected_output=t_info.get("expected_output", "Output description"),
-                        agent=agent_obj
-                    )
-                    tasks_list.append(task_obj)
-                
-                crew_process = Process.hierarchical if process_mode == "hierarchical" else Process.sequential
-                
-                crew_instance = Crew(
-                    agents=list(agent_instances.values()),
-                    tasks=tasks_list,
-                    process=crew_process,
-                    step_callback=step_callback_fn,
-                    verbose=True
-                )
-                
-                # Attach manager LLM if hierarchical
-                if process_mode == "hierarchical":
-                    manager_llm = get_llm(self.settings.default_llm)
-                    crew_instance.manager_llm = manager_llm
-                
-                # Kickoff Crew
-                logger.info(f"Kicking off sequential/hierarchical Crew: '{self.crew_name}'")
-                result_obj = crew_instance.kickoff()
-                final_output_str = getattr(result_obj, "raw", str(result_obj))
-                
-        except Exception as e:
-            logger.error(f"Execution crashed during Crew execution: {str(e)}")
-            final_output_str = f"Execution Failure: {str(e)}"
-            run_status = "failed"
-
-        # Apply Output Guardrails (Secret & PII Redaction)
-        final_output_str = sanitize_output(final_output_str)
-
-        # Calculate final totals (Input and Output tokens)
-        elapsed_sec = time.time() - start_time
-        total_tokens = sum(e.tokens_in + e.tokens_out for e in self.captured_steps)
-        total_cost = 0.0
-        
-        # Broadcast completed/failed event
-        end_event = StepEvent(
-            run_id=self.run_id,
-            timestamp=datetime.now(),
-            agent_name="Orchestrator",
-            task="Orchestration Finished",
-            tool_called="None",
-            tool_input={},
-            tool_output=final_output_str,
-            tokens_in=sum(e.tokens_in for e in self.captured_steps),
-            tokens_out=sum(e.tokens_out for e in self.captured_steps),
-            cost_usd=total_cost,
-            latency_ms=int(elapsed_sec * 1000),
-            status=run_status
-        )
-        publish_step_event(end_event)
-        
-        # Compile result object
-        result = RunResult(
+        return RunResult(
             run_id=self.run_id,
             crew_name=self.crew_name,
-            final_output=final_output_str,
+            final_output=output,
             steps=self.captured_steps,
-            total_tokens=total_tokens,
-            total_cost_usd=total_cost,
-            elapsed_seconds=elapsed_sec,
-            status=run_status
+            total_tokens=sum(e.tokens_in + e.tokens_out for e in self.captured_steps),
+            total_cost_usd=sum(e.cost_usd for e in self.captured_steps),
+            elapsed_seconds=elapsed,
+            status=status,
         )
-        return result
 
+    def _load_yaml(self, filename: str) -> Dict[str, Any]:
+        path = os.path.join(self.config_dir, filename)
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"{filename} not found in directory: {self.config_dir}")
+        with open(path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        if not isinstance(data, dict):
+            raise ValueError(f"{filename} must contain a mapping of names to settings")
+        return data
+
+    def _make_agent(self, info: Dict[str, Any], task_ref: Dict[str, str]) -> Agent:
+        role = info.get("role", "Assistant")
+        context = ToolContext(
+            agent_role=role, run_id=self.run_id, config_dir=self.config_dir, task_ref=task_ref
+        )
+        return Agent(
+            role=role,
+            goal=info.get("goal", "Support operations"),
+            backstory=info.get("backstory", ""),
+            llm=get_llm(info.get("llm") or self.settings.default_llm),
+            tools=resolve_agent_tools(info.get("tools") or [], context),
+            max_iter=self.settings.max_steps_default,
+            verbose=True,
+            allow_delegation=False,
+        )
+
+    def _execute(self) -> str:
+        """Builds agents and tasks from YAML, runs them and returns the final output."""
+        agents_data = self._load_yaml("agents.yaml")
+        tasks_data = self._load_yaml("tasks.yaml")
+
+        descriptions: Dict[str, str] = {}
+        for task_key, info in tasks_data.items():
+            if info.get("agent") not in agents_data:
+                raise ValueError(f"Agent '{info.get('agent')}' declared in task '{task_key}' does not exist.")
+            # Only the operator's own text is checked here. Earlier outputs are
+            # inserted later and marked as untrusted, so they cannot abort a run.
+            is_safe, description, warning = validate_and_sanitize_input(info.get("description", ""))
+            if not is_safe:
+                raise ValueError(f"Task '{task_key}' blocked by Input Guardrail: {warning}")
+            descriptions[task_key] = description
+
+        if self.settings.process.lower() == "parallel":
+            return self._run_parallel(agents_data, tasks_data, descriptions)
+        return self._run_in_order(agents_data, tasks_data, descriptions)
+
+    def _run_parallel(self, agents_data: Dict[str, Any], tasks_data: Dict[str, Any], descriptions: Dict[str, str]) -> str:
+        task_outputs: Dict[str, str] = {}
+
+        def run_single_task(task_key: str) -> Tuple[str, str]:
+            info = tasks_data[task_key]
+            agent_info = agents_data[info["agent"]]
+            task_ref = {"current_task": task_key, "agent_role": agent_info.get("role", "Assistant")}
+            # CrewAI 1.15+ raises "Executor is already running" if the same Agent
+            # is used in two concurrent kickoffs, so every task gets a fresh one.
+            agent = self._make_agent(agent_info, task_ref)
+            task = Task(
+                description=fill_task_outputs(descriptions[task_key], task_outputs),
+                expected_output=info.get("expected_output", "Success"),
+                agent=agent,
+            )
+            logger.info(f"Kicking off parallel Task: {task_key}")
+            on_step, on_task_done = self._build_callbacks(task_ref)
+            result = Crew(
+                agents=[agent],
+                tasks=[task],
+                step_callback=on_step,
+                task_callback=on_task_done,
+                verbose=True,
+            ).kickoff()
+            return task_key, getattr(result, "raw", str(result))
+
+        for batch in resolve_execution_batches(tasks_data):
+            if len(batch) == 1:
+                results = [run_single_task(batch[0])]
+            else:
+                with ThreadPoolExecutor(max_workers=len(batch)) as executor:
+                    results = list(executor.map(run_single_task, batch))
+            task_outputs.update(results)
+
+        return list(task_outputs.values())[-1] if task_outputs else "No tasks executed."
+
+    def _run_in_order(self, agents_data: Dict[str, Any], tasks_data: Dict[str, Any], descriptions: Dict[str, str]) -> str:
+        """Sequential and hierarchical modes: one crew runs the tasks as listed."""
+        task_ref: Dict[str, str] = {}
+        remaining = list(tasks_data)
+
+        def start_next_task() -> None:
+            if remaining:
+                task_key = remaining.pop(0)
+                agent_info = agents_data[tasks_data[task_key]["agent"]]
+                task_ref.update(current_task=task_key, agent_role=agent_info.get("role", "Assistant"))
+
+        on_step, on_task_done = self._build_callbacks(task_ref)
+
+        def finish_task(output: Any) -> None:
+            on_task_done(output)
+            start_next_task()
+
+        start_next_task()
+        agents = {key: self._make_agent(info, task_ref) for key, info in agents_data.items()}
+        tasks = [
+            Task(
+                description=descriptions[task_key],
+                expected_output=info.get("expected_output", "Output description"),
+                agent=agents[info["agent"]],
+            )
+            for task_key, info in tasks_data.items()
+        ]
+
+        hierarchical = self.settings.process.lower() == "hierarchical"
+        crew = Crew(
+            agents=list(agents.values()),
+            tasks=tasks,
+            process=Process.hierarchical if hierarchical else Process.sequential,
+            step_callback=on_step,
+            task_callback=finish_task,
+            verbose=True,
+            **({"manager_llm": get_llm(self.settings.default_llm)} if hierarchical else {}),
+        )
+        logger.info(f"Kicking off sequential/hierarchical Crew: '{self.crew_name}'")
+        result = crew.kickoff()
+        return getattr(result, "raw", str(result))

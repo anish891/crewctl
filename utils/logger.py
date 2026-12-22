@@ -4,6 +4,7 @@ import os
 import sys
 from datetime import datetime
 from typing import Any, Dict
+from utils.redact import redact
 
 class JsonFormatter(logging.Formatter):
     """
@@ -27,7 +28,7 @@ class JsonFormatter(logging.Formatter):
         if hasattr(record, "extra_fields"):
             log_record.update(getattr(record, "extra_fields"))
             
-        return json.dumps(log_record)
+        return json.dumps(redact(log_record), default=str)
 
 def get_logger(name: str, level: int = logging.INFO) -> logging.Logger:
     """

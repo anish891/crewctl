@@ -169,6 +169,8 @@ memory:
 
   crewctl run
 
+  Updating the ticket and sending the email ask for your approval (y/N).
+
   You will see the agent stream live in your terminal:
     - Task 1: Fetching Jira ticket HR-202, searching knowledge base
     - Task 2: Pulling Benefits_Guide.pdf from SharePoint
@@ -255,8 +257,8 @@ memory:
       contains only comments. Copy the blocks above exactly as shown.
 
   "Tool not permitted" error
-    → The role name in rbac.yaml must match the  role:  field in agents.yaml
-      character-for-character including capitalisation.
+    → The role name in rbac.yaml must match the  role:  field in agents.yaml.
+      Case is ignored, and spaces and underscores are the same.
       This demo uses "HR Support Specialist" in both files.
 
   "Agent 'hr_ticket_agent' does not exist" error

@@ -3,11 +3,13 @@ import json
 import hashlib
 from typing import List, Dict, Any, Optional
 from utils.config import load_settings
-from memory.vector_store import ChromaStore, PGVectorStore, Chunk, SearchResult
+from connectors.base import GuardedTool, run_guarded
+from memory.vector_store import ChromaStore, PGVectorStore, embedder_id
 from memory.loaders.file_loader import load_file
 from memory.loaders.confluence_loader import load_confluence_space
 from memory.loaders.sharepoint_loader import load_sharepoint_folder
 from crewai.tools import BaseTool
+from security.guardrails import wrap_untrusted
 from utils.logger import get_logger
 
 logger = get_logger("memory.knowledge")
@@ -23,17 +25,21 @@ class KnowledgeMemory:
     Coordinates local and remote document loaders, performs incremental SHA256 checksum checks,
     manages vector db upserts/deletions, and exposes the CrewAI search tool interface.
     """
-    def __init__(self, crew_id: str, config_dir: str = "."):
+    def __init__(self, crew_id: str, config_dir: str = ".", memory_file: Optional[str] = None):
         self.crew_id = crew_id
         self.config_dir = config_dir
-        self.settings = load_settings(config_dir)
+        self.settings = load_settings(config_dir, memory_file)
         
+        self.model = self.settings.memory.knowledge.embedding_model
+
         # Resolve backend vector store
         vs_backend = self.settings.memory.knowledge.vector_store.lower()
         if vs_backend == "pgvector":
-            self.store = PGVectorStore(crew_id=crew_id)
+            self.store = PGVectorStore(crew_id=crew_id, model=self.model)
         else:
-            self.store = ChromaStore(crew_id=crew_id)
+            self.store = ChromaStore(
+                crew_id=crew_id, persist_dir=os.path.join(config_dir, ".chroma_db"), model=self.model
+            )
             
         self.status_file = os.path.join(config_dir, ".index_status.json")
         self.index_status = self._load_status()
@@ -55,6 +61,15 @@ class KnowledgeMemory:
                 json.dump(self.index_status, f, indent=2)
         except Exception as e:
             logger.warning(f"Could not persist index status manifest: {str(e)}")
+
+    def _signature(self, content: bytes) -> str:
+        """Changes when the content or anything that shapes the stored vectors changes."""
+        knowledge = self.settings.memory.knowledge
+        prefix = (
+            f"{knowledge.vector_store}|{embedder_id(self.model)}|"
+            f"{knowledge.chunk_size}|{knowledge.chunk_overlap}|"
+        )
+        return hashlib.sha256(prefix.encode("utf-8") + content).hexdigest()
 
     def ingest_all(self, force: bool = False) -> Dict[str, Any]:
         """
@@ -83,7 +98,7 @@ class KnowledgeMemory:
                         
                     # 1. Compute SHA256 of file
                     with open(abs_path, "rb") as f:
-                        file_hash = hashlib.sha256(f.read()).hexdigest()
+                        file_hash = self._signature(f.read())
                         
                     # 2. Check incremental status
                     if not force and self.index_status.get(abs_path) == file_hash:
@@ -112,7 +127,7 @@ class KnowledgeMemory:
                     if chunks:
                         # Compute aggregate content hash of text
                         comb_text = "".join(c.text for c in chunks)
-                        content_hash = hashlib.sha256(comb_text.encode("utf-8")).hexdigest()
+                        content_hash = self._signature(comb_text.encode("utf-8"))
                         
                         if not force and self.index_status.get(source_key) == content_hash:
                             logger.info(f"Incremental Ingestion: confluence space '{space_key}' is unchanged. Skipping.")
@@ -140,7 +155,7 @@ class KnowledgeMemory:
                     chunks = load_sharepoint_folder(site, folder_path, auth_val, chunk_size, chunk_overlap)
                     if chunks:
                         comb_text = "".join(c.text for c in chunks)
-                        content_hash = hashlib.sha256(comb_text.encode("utf-8")).hexdigest()
+                        content_hash = self._signature(comb_text.encode("utf-8"))
                         
                         if not force and self.index_status.get(source_key) == content_hash:
                             logger.info(f"Incremental Ingestion: sharepoint folder '{folder_path}' is unchanged. Skipping.")
@@ -186,25 +201,29 @@ class KnowledgeMemory:
         class RAGSearchSchema(BaseModel):
             query: str = Field(..., description="Query phrase for finding details in knowledge files.")
             
-        class RAGSearchTool(BaseTool):
+        def search(query: str) -> str:
+            hits = instance.retrieve(query, top_k=5)
+            if not hits:
+                return "Search query did not return any matches in corporate knowledge logs. If documents were added or changed, run 'crewctl index'."
+            response = f"RAG Query Hits for '{query}':\n\n"
+            for idx, hit in enumerate(hits):
+                response += f"[{idx + 1}] Title: {hit['title']} | Source: {hit['source_url']}\n"
+                response += f"Content: {hit['text']}\n"
+                response += f"Similarity Match: {hit['score']:.2%}\n\n"
+            return wrap_untrusted(response, "the knowledge base")
+
+        class RAGSearchTool(GuardedTool):
             name: str = "knowledge.search"
             description: str = (
                 "Search corporate policies, procedures, onboarding documents, "
                 "or configuration wikis stored in Confluence, SharePoint, and PDFs."
             )
             args_schema: Any = RAGSearchSchema
-            
+
             def _run(self, query: str) -> str:
-                logger.info(f"RAG Search invoked for query: '{query}'")
-                hits = instance.retrieve(query, top_k=5)
-                if not hits:
-                    return "Search query did not return any matches in corporate knowledge logs."
-                    
-                response = f"RAG Query Hits for '{query}':\n\n"
-                for idx, hit in enumerate(hits):
-                    response += f"[{idx + 1}] Title: {hit['title']} | Source: {hit['source_url']}\n"
-                    response += f"Content: {hit['text']}\n"
-                    response += f"Similarity Match: {hit['score']:.2%}\n\n"
-                return response
-                
+                return run_guarded(
+                    self.context, "knowledge.search", {"query": query},
+                    lambda: search(query), read_only=True,
+                )
+
         return RAGSearchTool()

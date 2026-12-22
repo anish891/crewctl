@@ -1,6 +1,5 @@
-from typing import Optional
 from crewai import LLM
-from security.secrets import get_secret
+from security.secrets import get_first_secret, get_secret
 from utils.logger import get_logger
 
 logger = get_logger("runtime.llm_router")
@@ -38,7 +37,7 @@ def _build_azure_llm(model_string: str) -> LLM:
 
     Required env vars:
         AZURE_OPENAI_API_KEY     – your Azure resource key
-        AZURE_OPENAI_ENDPOINT    – e.g. https://ai-native-dev-llm.cognitiveservices.azure.com
+        AZURE_OPENAI_ENDPOINT    – e.g. https://your-resource-name.cognitiveservices.azure.com (required)
         AZURE_OPENAI_DEPLOYMENT  – deployment name (e.g. gpt-4o); auto-derived
                                    from the model slug after '/' if not set
         AZURE_OPENAI_API_VERSION – defaults to 2024-08-01-preview
@@ -48,10 +47,11 @@ def _build_azure_llm(model_string: str) -> LLM:
     api_key = get_secret("AZURE_OPENAI_API_KEY")
     if not api_key:
         raise ValueError("AZURE_OPENAI_API_KEY is not set.")
-    endpoint = (
-        get_secret("AZURE_OPENAI_ENDPOINT")
-        or "https://ai-native-dev-llm.cognitiveservices.azure.com"
-    )
+    endpoint = get_secret("AZURE_OPENAI_ENDPOINT")
+    if not endpoint:
+        raise ValueError("AZURE_OPENAI_ENDPOINT is not set.")
+    if not endpoint.startswith("https://"):
+        raise ValueError("AZURE_OPENAI_ENDPOINT must start with https://")
     api_version = get_secret("AZURE_OPENAI_API_VERSION") or "2024-08-01-preview"
 
     parts = model_string.split("/", 1)
@@ -80,141 +80,43 @@ def _build_azure_llm(model_string: str) -> LLM:
     )
 
 
+# Provider -> names of the secrets that can hold its API key
+_API_KEYS = {
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "groq": ("GROQ_API_KEY",),
+    "mistral": ("MISTRAL_API_KEY",),
+    "cohere": ("COHERE_API_KEY",),
+    "huggingface": ("HUGGINGFACE_API_KEY",),
+}
+
+
 def get_llm(model_string: str) -> LLM:
     """
-    Instantiates and returns a CrewAI-compatible LLM object.
+    Instantiates the CrewAI LLM for a model string such as "azure/gpt-4o".
 
-    Falls back in this order for unknown/failing providers:
-      1. Azure OpenAI (if AZURE_OPENAI_API_KEY is set)
-      2. OpenAI direct (if OPENAI_API_KEY is set)
-      3. Stub LLM (keeps process alive; inference calls will fail with a clear message)
+    Raises ValueError if the provider is unknown or not configured. It never
+    switches to another provider, because that would send prompts and company
+    data somewhere the operator did not choose.
     """
     logger.info(f"Routing LLM for model string: '{model_string}'")
 
-    parts = model_string.split("/", 1)
-    provider = parts[0].lower() if len(parts) > 1 else "openai"
+    provider = model_string.split("/", 1)[0].lower() if "/" in model_string else "openai"
 
-    # ── Azure OpenAI ─────────────────────────────────────────────────────────
     if provider == "azure":
-        try:
-            return _build_azure_llm(model_string)
-        except Exception as e:
-            logger.error(f"Azure LLM init failed: {e}")
-            return _fallback_llm(model_string)
-
-    # ── OpenAI direct ────────────────────────────────────────────────────────
-    if provider == "openai":
-        api_key = get_secret("OPENAI_API_KEY")
-        # No OpenAI key but Azure key present → transparently re-route
-        if not api_key and get_secret("AZURE_OPENAI_API_KEY"):
-            logger.info("No OPENAI_API_KEY found; routing to Azure OpenAI.")
-            azure_model = f"azure/{parts[1]}" if len(parts) > 1 else "azure/gpt-4o"
-            try:
-                return _build_azure_llm(azure_model)
-            except Exception as e:
-                logger.error(f"Azure transparent fallback failed: {e}")
-                return _fallback_llm(model_string)
-        try:
-            return LLM(model=model_string, api_key=api_key)
-        except Exception as e:
-            logger.error(f"OpenAI LLM init failed: {e}")
-            return _fallback_llm(model_string)
-
-    # ── Anthropic ────────────────────────────────────────────────────────────
-    if provider == "anthropic":
-        try:
-            return LLM(model=model_string, api_key=get_secret("ANTHROPIC_API_KEY"))
-        except Exception as e:
-            logger.error(f"Anthropic LLM init failed: {e}")
-            return _fallback_llm(model_string)
-
-    # ── Google / Gemini ──────────────────────────────────────────────────────
-    if provider in ("google", "gemini"):
-        api_key = get_secret("GEMINI_API_KEY") or get_secret("GOOGLE_API_KEY")
-        try:
-            return LLM(model=model_string, api_key=api_key)
-        except Exception as e:
-            logger.error(f"Google/Gemini LLM init failed: {e}")
-            return _fallback_llm(model_string)
-
-    # ── Ollama (local) ───────────────────────────────────────────────────────
+        return _build_azure_llm(model_string)
     if provider == "ollama":
         base_url = get_secret("OLLAMA_BASE_URL") or "http://localhost:11434"
-        try:
-            return LLM(model=model_string, api_key="ollama", api_base=base_url)
-        except Exception as e:
-            logger.error(f"Ollama LLM init failed: {e}")
-            return _fallback_llm(model_string)
-
-    # ── Groq ─────────────────────────────────────────────────────────────────
-    if provider == "groq":
-        try:
-            return LLM(model=model_string, api_key=get_secret("GROQ_API_KEY"))
-        except Exception as e:
-            logger.error(f"Groq LLM init failed: {e}")
-            return _fallback_llm(model_string)
-
-    # ── Mistral ──────────────────────────────────────────────────────────────
-    if provider == "mistral":
-        try:
-            return LLM(model=model_string, api_key=get_secret("MISTRAL_API_KEY"))
-        except Exception as e:
-            logger.error(f"Mistral LLM init failed: {e}")
-            return _fallback_llm(model_string)
-
-    # ── Cohere ───────────────────────────────────────────────────────────────
-    if provider == "cohere":
-        try:
-            return LLM(model=model_string, api_key=get_secret("COHERE_API_KEY"))
-        except Exception as e:
-            logger.error(f"Cohere LLM init failed: {e}")
-            return _fallback_llm(model_string)
-
-    # ── HuggingFace Inference API ────────────────────────────────────────────
-    if provider == "huggingface":
-        try:
-            return LLM(model=model_string, api_key=get_secret("HUGGINGFACE_API_KEY"))
-        except Exception as e:
-            logger.error(f"HuggingFace LLM init failed: {e}")
-            return _fallback_llm(model_string)
-
-    # ── AWS Bedrock ──────────────────────────────────────────────────────────
+        return LLM(model=model_string, api_key="ollama", api_base=base_url)
     if provider == "bedrock":
-        aws_region = get_secret("AWS_DEFAULT_REGION") or "us-east-1"
-        try:
-            return LLM(model=model_string, aws_region_name=aws_region)
-        except Exception as e:
-            logger.error(f"Bedrock LLM init failed: {e}")
-            return _fallback_llm(model_string)
+        return LLM(model=model_string, aws_region_name=get_secret("AWS_DEFAULT_REGION") or "us-east-1")
+    if provider not in _API_KEYS:
+        raise ValueError(f"Unknown LLM provider '{provider}' in '{model_string}'.")
 
-    # ── Unknown provider ─────────────────────────────────────────────────────
-    logger.warning(f"Unknown provider '{provider}' — attempting smart fallback.")
-    return _fallback_llm(model_string)
-
-
-def _fallback_llm(original_model: str) -> LLM:
-    """
-    Smart fallback:
-      1. Azure OpenAI if AZURE_OPENAI_API_KEY is set
-      2. OpenAI if OPENAI_API_KEY is set
-      3. Stub LLM (won't crash on init; will fail at inference with a clear message)
-    """
-    if get_secret("AZURE_OPENAI_API_KEY"):
-        logger.warning(f"Falling back from '{original_model}' → Azure OpenAI.")
-        try:
-            return _build_azure_llm("azure/gpt-4o")
-        except Exception as e:
-            logger.error(f"Azure fallback failed: {e}")
-
-    openai_key = get_secret("OPENAI_API_KEY")
-    if openai_key:
-        logger.warning(f"Falling back from '{original_model}' → OpenAI gpt-4o.")
-        try:
-            return LLM(model="openai/gpt-4o", api_key=openai_key)
-        except Exception as e:
-            logger.error(f"OpenAI fallback failed: {e}")
-
-    logger.error(
-        "No API keys found. Set AZURE_OPENAI_API_KEY or OPENAI_API_KEY."
-    )
-    return LLM(model="openai/gpt-4o", api_key="NO_KEY_CONFIGURED")
+    names = _API_KEYS[provider]
+    api_key = get_first_secret(*names)
+    if not api_key:
+        raise ValueError(f"No API key for '{model_string}'. Set {' or '.join(names)}.")
+    return LLM(model=model_string, api_key=api_key)

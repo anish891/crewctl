@@ -7,7 +7,35 @@ logger = get_logger("security.secrets")
 # Thread-safe in-memory cache for fetched secrets
 _secrets_cache: Dict[str, str] = {}
 
-def get_secret(key: str, backend: str = "env") -> Optional[str]:
+# Backend used when get_secret is called without one; set from config.yaml
+_default_backend = "env"
+
+def configure_backend(backend: str) -> None:
+    """Selects the secrets backend for this process: env, vault or aws."""
+    global _default_backend
+    backend = str(backend or "env").lower()
+    if backend not in ("env", "vault", "aws", "aws_secrets_manager"):
+        raise ValueError(f"Unknown secrets_backend '{backend}'. Use env, vault or aws.")
+    _default_backend = backend
+
+def get_first_secret(*keys: str) -> Optional[str]:
+    """Returns the first of several secret names that has a value."""
+    for key in keys:
+        value = get_secret(key)
+        if value:
+            return value
+    return None
+
+def resolve_secret_ref(value: Optional[str], *fallback_keys: str) -> Optional[str]:
+    """
+    Resolves an 'auth' setting: 'env:NAME' is looked up as a secret, any other
+    value is returned as is, and an empty one falls back to the given names.
+    """
+    if isinstance(value, str) and value.startswith("env:"):
+        return get_secret(value[len("env:"):].strip())
+    return value or get_first_secret(*fallback_keys)
+
+def get_secret(key: str, backend: Optional[str] = None) -> Optional[str]:
     """
     Retrieves a secret.
     Always checks environment variables first.
@@ -24,7 +52,7 @@ def get_secret(key: str, backend: str = "env") -> Optional[str]:
         return val
 
     # Lookup secret backend if env lookup failed
-    backend_lower = backend.lower()
+    backend_lower = (backend or _default_backend).lower()
     if backend_lower == "vault":
         val = _fetch_from_vault(key)
     elif backend_lower == "aws_secrets_manager" or backend_lower == "aws":
@@ -58,9 +86,13 @@ def _fetch_from_vault(key: str) -> Optional[str]:
             return None
         
         client = hvac.Client(url=vault_url, token=vault_token)
-        path = os.getenv("VAULT_SECRET_PATH", "secret/data/crewctl")
-        
-        response = client.secrets.kv.v2.read_secret_version(path=path)
+        # Accept both "secret/data/crewctl" and "secret/crewctl": the KV v2
+        # client adds the "data/" part itself.
+        full_path = os.getenv("VAULT_SECRET_PATH", "secret/data/crewctl").strip("/")
+        mount, _, path = full_path.partition("/")
+        path = path[len("data/"):] if path.startswith("data/") else path
+
+        response = client.secrets.kv.v2.read_secret_version(path=path, mount_point=mount)
         data = response.get("data", {}).get("data", {})
         return data.get(key)
     except ImportError:

@@ -1,5 +1,18 @@
-/.venv
+.venv/
 .DS_Store
 .env
+.env.*
+!.env.example*
 __pycache__/
+*.py[cod]
 *.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Generated at runtime
+.chroma_db/
+.index_status.json
+.crewctl/
+output/
+scratch/

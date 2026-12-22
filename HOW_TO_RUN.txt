@@ -104,7 +104,7 @@ QUICK START (5 steps)
       Monitor an external crew script and stream its output.
 
   crewctl deploy
-      Simulate a deployment to a Kubernetes cluster (demo mode).
+      Placeholder. Deployment is not implemented.
 
 ================================================================================
   YAML FILES — WHAT EACH ONE DOES
@@ -168,13 +168,13 @@ QUICK START (5 steps)
   servicenow.update_ticket   Update a ServiceNow incident
 
   confluence.get_page        Fetch a Confluence page by title
-  confluence.search          Full-text search across Confluence spaces
+  confluence.create_page     Create a Confluence page
 
   sharepoint.get_file        Download a file from SharePoint
-  sharepoint.list_files      List files in a SharePoint folder
+  sharepoint.upload_file     Upload a file to SharePoint
 
   outlook.send_email         Send an email via Microsoft Graph API
-  outlook.read_emails        Read recent emails from an Outlook mailbox
+  outlook.get_messages       Read recent emails from an Outlook mailbox
 
   sap.get_record             Query an SAP table record
   sap.update_record          Update a field in an SAP table
@@ -203,27 +203,21 @@ QUICK START (5 steps)
          - mytool.my_method
 
 ================================================================================
-  SAMPLE WORKFLOW — STOCK RESEARCH (the default config)
+  SAMPLE WORKFLOW — RESEARCH REPORT (the default config)
 ================================================================================
 
-  The default agents.yaml + tasks.yaml ships a 3-task stock research crew:
+  The default agents.yaml + tasks.yaml ship a 4-task research crew:
 
-    Task 1: fetch_stock_prices
-      → stock_research_agent fetches live prices for AAPL, MSFT, NVDA
-      → uses web_search.get_stock
-
-    Task 2: search_latest_news   (runs in parallel with Task 1)
-      → searches web and scrapes top articles
-      → uses web_search.search + web_search.scrape_page
-
-    Task 3: write_research_report  (waits for Tasks 1 & 2)
-      → assembles a formatted investment brief
-      → optionally emails it via outlook.send_email
+    review_internal_documents, perform_web_search   (run in parallel)
+      → one agent reads the runbook and knowledge base, another the web
+    save_findings
+      → saves the notes to ./output/search_findings.txt after you approve it
+    write_research_report
+      → writes the final report
 
   Required env vars for this workflow:
-    AZURE_OPENAI_API_KEY (or OPENAI_API_KEY)
-    SERPER_API_KEY
-    ALPHAVANTAGE_API_KEY
+    AZURE_OPENAI_API_KEY and AZURE_OPENAI_ENDPOINT
+    SERPER_API_KEY (without it, web search returns sample results)
 
 ================================================================================
   TROUBLESHOOTING

@@ -47,13 +47,13 @@ class Settings:
     default_llm: str = "azure/gpt-4o"
     memory: MemorySettings = field(default_factory=MemorySettings)
 
-def load_settings(config_dir: str = ".") -> Settings:
+def load_settings(config_dir: str = ".", memory_file: Optional[str] = None) -> Settings:
     """
     Loads and merges config.yaml and memory.yaml from the specified directory.
     If the files do not exist, returns defaults.
     """
     config_path = os.path.join(config_dir, "config.yaml")
-    memory_path = os.path.join(config_dir, "memory.yaml")
+    memory_path = memory_file or os.path.join(config_dir, "memory.yaml")
     
     settings = Settings()
     
@@ -78,7 +78,7 @@ def load_settings(config_dir: str = ".") -> Settings:
                 settings.default_llm = cfg["default_llm"]
             if "llm_costs" in cfg:
                 # Merge or overwrite costs
-                for k, v in cfg["llm_costs"].items():
+                for k, v in (cfg["llm_costs"] or {}).items():
                     settings.llm_costs[k] = LLMCost(
                         input_per_1k=float(v.get("input_per_1k", 0.0)),
                         output_per_1k=float(v.get("output_per_1k", 0.0))
@@ -88,18 +88,18 @@ def load_settings(config_dir: str = ".") -> Settings:
     if os.path.exists(memory_path):
         with open(memory_path, "r", encoding="utf-8") as f:
             mem = yaml.safe_load(f) or {}
-            mem_section = mem.get("memory", {})
+            mem_section = mem.get("memory") or {}
             settings.memory.conversation = mem_section.get("conversation", True)
             
-            persistent_cfg = mem_section.get("persistent", {})
+            persistent_cfg = mem_section.get("persistent") or {}
             settings.memory.persistent.backend = persistent_cfg.get("backend", "redis")
             settings.memory.persistent.ttl_days = int(persistent_cfg.get("ttl_days", 30))
             
-            knowledge_cfg = mem_section.get("knowledge", {})
+            knowledge_cfg = mem_section.get("knowledge") or {}
             settings.memory.knowledge.vector_store = knowledge_cfg.get("vector_store", "chroma")
             settings.memory.knowledge.chunk_size = int(knowledge_cfg.get("chunk_size", 512))
             settings.memory.knowledge.chunk_overlap = int(knowledge_cfg.get("chunk_overlap", 64))
             settings.memory.knowledge.embedding_model = knowledge_cfg.get("embedding_model", "text-embedding-3-small")
-            settings.memory.knowledge.sources = knowledge_cfg.get("sources", [])
+            settings.memory.knowledge.sources = knowledge_cfg.get("sources") or []
             
     return settings

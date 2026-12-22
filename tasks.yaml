@@ -1,23 +1,40 @@
-
-
+review_internal_documents:
+  agent: internal_researcher
+  description: >
+    1. Read the company's existing runbook file located at './docs/runbook.txt' using the local_file.read_file tool.
+    2. Search the internal knowledge base using the knowledge.search tool for "VPN Troubleshooting Guide" and "Onboarding Checklist".
+  expected_output: >
+    A summary of the runbook and of what the knowledge base returned.
+  depends_on: []
 
 perform_web_search:
   agent: lead_researcher
   description: >
-    1. Read the company's existing runbook file located at './docs/runbook.txt' using the local_file.read_file tool.
-    2. Search the internal knowledge base using the knowledge.search tool for the term "VPN Troubleshooting Guide" or "Onboarding Checklist" to see if there is any stored vector memory.
-    3. Search the web using web_search.search for: "Key trends in generative AI agent orchestrators for enterprise 2026".
-    4. Review the search results, find the top 2-3 most promising URLs, and scrape their content using web_search.scrape_page.
-    5. Save/persist your raw search findings and notes into a new local file at './docs/search_findings.txt' using the local_file.write_file tool.
+    1. Search the web using web_search.search for: "Key trends in generative AI agent orchestrators for enterprise 2026".
+    2. Review the search results, find the top 2-3 most promising URLs, and scrape their content using web_search.scrape_page.
   expected_output: >
-    A detailed research synthesis containing raw notes, key facts, statistics, and URLs gathered from the web, and confirmation that the findings were saved to './docs/search_findings.txt'.
+    A detailed research synthesis containing raw notes, key facts, statistics, and URLs gathered from the web.
   depends_on: []
 
+save_findings:
+  agent: records_clerk
+  description: >
+    Save these research notes to './output/search_findings.txt' using the local_file.write_file tool:
+    {perform_web_search}
+  expected_output: >
+    Confirmation that the notes were saved, or the reason they were not.
+  depends_on:
+    - perform_web_search
+
+# Listed last, so its result is the final output of the run
 write_research_report:
   agent: senior_writer
   description: >
-    Review the research findings generated from the perform_web_search task:
+    Review the research findings:
     {perform_web_search}
+
+    And the summary of internal documents:
+    {review_internal_documents}
 
     Synthesize this information into a structured, executive-ready research report.
     Use clear markdown formatting with headers, bullet points, and a "Sources Cited" section at the end.
@@ -25,5 +42,4 @@ write_research_report:
     A polished markdown-formatted research report containing executive summaries, key trends, architectural comparisons, and clear citations of the scraped URLs.
   depends_on:
     - perform_web_search
-
-
+    - review_internal_documents

@@ -1,6 +1,6 @@
 from typing import Any, Dict
 from connectors.base import BaseConnector
-from security.secrets import get_secret
+from security.secrets import resolve_secret_ref
 from utils.logger import get_logger
 
 logger = get_logger("connectors.outlook")
@@ -14,9 +14,9 @@ class OutlookConnector(BaseConnector):
         self.auth_token = None
 
     def authenticate(self) -> None:
-        self.auth_token = self.config.get("auth") or get_secret("OUTLOOK_TOKEN")
+        self.auth_token = resolve_secret_ref(self.config.get("auth"), "OUTLOOK_TOKEN", "OUTLOOK_CLIENT_SECRET")
         if not self.auth_token:
-            logger.warning("No OUTLOOK_TOKEN secret resolved; operating in mock credential mode.")
+            logger.warning("No OUTLOOK_CLIENT_SECRET secret resolved; operating in mock credential mode.")
 
     def send_email(self, recipient: str, subject: str, body: str) -> str:
         """

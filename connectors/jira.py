@@ -1,6 +1,6 @@
 from typing import Any, Dict
 from connectors.base import BaseConnector
-from security.secrets import get_secret
+from security.secrets import get_first_secret, resolve_secret_ref
 from utils.logger import get_logger
 
 logger = get_logger("connectors.jira")
@@ -16,8 +16,8 @@ class JiraConnector(BaseConnector):
 
     def authenticate(self) -> None:
         # Retrieve secrets through secrets manager
-        self.url = self.config.get("url") or get_secret("JIRA_URL") or "https://mock-company.atlassian.net"
-        self.token = self.config.get("auth") or get_secret("JIRA_TOKEN")
+        self.url = self.config.get("url") or get_first_secret("JIRA_URL") or "https://mock-company.atlassian.net"
+        self.token = resolve_secret_ref(self.config.get("auth"), "JIRA_TOKEN")
         if not self.token:
             logger.warning("No JIRA_TOKEN secret resolved; operating in mock credential mode.")
 

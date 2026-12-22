@@ -1,11 +1,16 @@
-
+# Names are agent roles from agents.yaml. Case is ignored, and spaces and
+# underscores are the same. A role that is not listed may not call any tool.
 roles:
   lead_web_research_analyst:
     allowed_tools:
       - web_search.search
       - web_search.scrape_page
+  internal_knowledge_analyst:
+    allowed_tools:
       - local_file.read_file
-      - local_file.write_file
       - knowledge.search
+  records_clerk:
+    allowed_tools:
+      - local_file.write_file
   senior_report_writer:
     allowed_tools: []

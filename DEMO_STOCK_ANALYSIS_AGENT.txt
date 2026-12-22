@@ -29,7 +29,7 @@ To enable live Google Search results and real stock quotes:
   export SERPER_API_KEY="your-serper-api-key-here"
   
   # Alpha Vantage Key (Free from https://www.alphavantage.co)
-  export ALPHA_VANTAGE_KEY="your-alpha-vantage-key-here"
+  export ALPHAVANTAGE_API_KEY="your-alpha-vantage-key-here"
 
 ================================================================================
   STEP 2 — COPY INTO config.yaml  (replace entire file contents)
@@ -115,7 +115,7 @@ compile_investment_brief:
 ================================================================================
 
 roles:
-  stock_researcher:
+  stock_research_analyst:
     allowed_tools:
       - web_search.get_stock
       - web_search.search

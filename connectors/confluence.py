@@ -1,6 +1,6 @@
 from typing import Any, Dict
 from connectors.base import BaseConnector
-from security.secrets import get_secret
+from security.secrets import get_first_secret, resolve_secret_ref
 from utils.logger import get_logger
 
 logger = get_logger("connectors.confluence")
@@ -15,8 +15,8 @@ class ConfluenceConnector(BaseConnector):
         self.auth_token = None
 
     def authenticate(self) -> None:
-        self.url = self.config.get("base_url") or get_secret("CONFLUENCE_URL") or "https://mock-company.atlassian.net/wiki"
-        self.auth_token = self.config.get("auth") or get_secret("CONFLUENCE_TOKEN")
+        self.url = self.config.get("base_url") or get_first_secret("CONFLUENCE_URL") or "https://mock-company.atlassian.net/wiki"
+        self.auth_token = resolve_secret_ref(self.config.get("auth"), "CONFLUENCE_TOKEN")
         if not self.auth_token:
             logger.warning("No CONFLUENCE_TOKEN secret resolved; operating in mock credential mode.")
 

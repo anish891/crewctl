@@ -6,23 +6,32 @@ build-backend = "setuptools.build_meta"
 name = "enterprise-agent"
 version = "0.1.0"
 description = "No-code enterprise AI agent orchestration framework (crewctl)"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.14"  # same range as crewai
 dependencies = [
     "pyyaml>=6.0",
     "redis>=5.0",
-    "chromadb>=0.4",
-    "openai>=1.30",
-    "anthropic>=0.12",
-    "google-generativeai>=0.6",
+    "chromadb>=1.0",
+    "openai>=2.30",
     "requests>=2.32",
-    "loguru>=0.7",
     "pydantic>=2.5",
-    "crewai>=0.80.0",
+    # The extras bring in the Anthropic and Gemini clients in versions crewai supports
+    "crewai[anthropic,google-genai]>=1.15",
     "click>=8.1",
     "rich>=13.0",
-    "numpy>=1.26",
+    "urllib3>=2.0",
+    "tiktoken>=0.8",
+    "pypdf>=5.0",
+    "python-docx>=1.1",
     "python-dotenv>=1.0.0",
 ]
+
+[project.optional-dependencies]
+pgvector = ["psycopg2-binary>=2.9"]
+vault = ["hvac>=2.0"]
+aws = ["boto3>=1.34"]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
 
 [project.scripts]
 crewctl = "cli.main:cli"
@@ -30,3 +39,11 @@ crewctl = "cli.main:cli"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["cli*", "connectors*", "memory*", "monitoring*", "runtime*", "security*", "utils*"]
+
+[tool.setuptools.package-data]
+"monitoring.static" = ["*"]
+"monitoring.static.vendor" = ["*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

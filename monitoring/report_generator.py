@@ -6,9 +6,10 @@ for any historical or active agent crew run.
 
 import os
 import json
+import re
 from datetime import datetime
 from typing import Dict, Any, Optional
-from monitoring.audit import get_events_by_run, list_all_runs
+from monitoring.audit import get_events_by_run, get_run, make_private, open_private
 from utils.logger import get_logger
 
 logger = get_logger("monitoring.report_generator")
@@ -18,8 +19,7 @@ def generate_markdown_report(run_id: str) -> str:
     Generates a formatted Markdown report for a specific run ID.
     """
     events = get_events_by_run(run_id)
-    runs = list_all_runs(limit=100)
-    run_meta = next((r for r in runs if r["run_id"] == run_id), None)
+    run_meta = get_run(run_id)
     
     crew_name = run_meta.get("crew_name", "Agent Crew") if run_meta else "Agent Crew"
     status = run_meta.get("status", "completed") if run_meta else "completed"
@@ -27,7 +27,7 @@ def generate_markdown_report(run_id: str) -> str:
     total_cost = run_meta.get("total_cost_usd", 0.0) if run_meta else sum(e.get("cost_usd", 0.0) for e in events)
     total_tokens = run_meta.get("total_tokens", 0) if run_meta else sum(e.get("tokens_in", 0) + e.get("tokens_out", 0) for e in events)
     elapsed_sec = run_meta.get("elapsed_seconds", 0.0) if run_meta else 0.0
-    final_output = run_meta.get("final_output", "") if run_meta else ""
+    final_output = run_meta.get("final_output") if run_meta else ""
     
     # Calculate step breakdown per agent
     agent_stats: Dict[str, Dict[str, Any]] = {}
@@ -102,10 +102,13 @@ def save_report_to_disk(run_id: str, output_dir: Optional[str] = None) -> str:
         output_dir = os.path.join(home, ".crewctl", "reports")
         os.makedirs(output_dir, exist_ok=True)
         
-    filepath = os.path.join(output_dir, f"report_{run_id}.md")
+    # Keep the file inside output_dir whatever the run id contains
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", run_id)
+    filepath = os.path.join(output_dir, f"report_{safe_id}.md")
     report_content = generate_markdown_report(run_id)
     
-    with open(filepath, "w", encoding="utf-8") as f:
+    with open_private(filepath, "w") as f:
         f.write(report_content)
+    make_private(filepath, 0o600)
         
     return filepath

@@ -5,7 +5,7 @@ from typing import List, Dict, Any, Optional
 from urllib.parse import urljoin
 from memory.vector_store import Chunk
 from utils.logger import get_logger
-from security.secrets import get_secret
+from security.secrets import resolve_secret_ref
 
 logger = get_logger("memory.loaders.confluence_loader")
 
@@ -21,11 +21,10 @@ def load_confluence_space(
     strips HTML markup, and splits text into searchable chunks.
     """
     logger.info(f"Indexing Confluence space '{space_key}' from {base_url}")
-    token = auth_token or get_secret("CONFLUENCE_TOKEN")
+    token = resolve_secret_ref(auth_token, "CONFLUENCE_TOKEN")
 
-    # Mock mode fallback for local execution without active credentials
-    if not token or "mock" in base_url.lower():
-        logger.warning("CONFLUENCE_TOKEN is empty or mock URL detected. Running Confluence indexer in mock mode.")
+    if "mock" in base_url.lower():
+        logger.warning("Mock URL detected. Indexing built-in sample documents.")
         mock_pages = [
             {
                 "id": "1001",
@@ -41,6 +40,10 @@ def load_confluence_space(
             }
         ]
         return _process_pages(mock_pages, space_key, chunk_size, chunk_overlap)
+
+    # Without this check, sample documents or nothing at all would be indexed silently
+    if not token:
+        raise ValueError(f"No access token for {base_url}. Set CONFLUENCE_TOKEN.")
 
     headers = {
         "Authorization": f"Bearer {token}",
@@ -86,8 +89,7 @@ def load_confluence_space(
                 url = None
     except Exception as e:
         logger.error(f"Error fetching Confluence space '{space_key}': {str(e)}")
-        # Safe fallback: return empty to avoid failing the entire ingestion sequence
-        return []
+        raise
 
     return _process_pages(pages, space_key, chunk_size, chunk_overlap)
 
