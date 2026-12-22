@@ -1,6 +1,6 @@
 from typing import Any, Dict
 from connectors.base import BaseConnector
-from security.secrets import get_secret
+from security.secrets import get_first_secret
 from utils.logger import get_logger
 
 logger = get_logger("connectors.sap")
@@ -15,10 +15,10 @@ class SapConnector(BaseConnector):
         self.client_id = None
 
     def authenticate(self) -> None:
-        self.api_url = self.config.get("api_url") or get_secret("SAP_API_URL") or "https://mock-sap-gateway.company.com"
-        self.client_id = self.config.get("client_id") or get_secret("SAP_CLIENT_ID")
+        self.api_url = self.config.get("api_url") or get_first_secret("SAP_HOST", "SAP_API_URL") or "https://mock-sap-gateway.company.com"
+        self.client_id = self.config.get("client_id") or get_first_secret("SAP_API_KEY", "SAP_CLIENT_ID")
         if not self.client_id:
-            logger.warning("No SAP_CLIENT_ID secret resolved; operating in mock credential mode.")
+            logger.warning("No SAP_API_KEY secret resolved; operating in mock credential mode.")
 
     def get_record(self, table: str, record_id: str) -> str:
         """

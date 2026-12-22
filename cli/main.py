@@ -1,9 +1,7 @@
 import os
 import sys
 import click
-import threading
 import json
-import time
 from typing import Optional
 try:
     from dotenv import load_dotenv
@@ -14,6 +12,7 @@ except ImportError:
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from runtime.orchestrator import CrewOrchestrator
 from cli.index import index_source
@@ -77,20 +76,20 @@ llm_costs:
 """
 
     # 2. RBAC rules definition
-    rbac_yaml = """# Access control permission schema
+    rbac_yaml = """# Access control: names are agent roles from agents.yaml, lower case with underscores
 roles:
-  it_support_agent:
+  it_support_specialist:
     allowed_tools:
       - jira.*
       - servicenow.*
       - outlook.send_email
       - knowledge.search
-  hr_agent:
+  hr_specialist:
     allowed_tools:
       - sharepoint.*
       - outlook.send_email
       - knowledge.search
-  analyst_agent:
+  financial_analyst:
     allowed_tools:
       - sap.*
       - outlook.send_email
@@ -238,11 +237,11 @@ def run() -> None:
     
     if res.status == "completed":
         console.print("\n[green]Crew Execution Finished Successfully![/green]")
-        console.print(Panel(res.final_output, title="Final Crew Output Result", border_style="green"))
+        console.print(Panel(Text(res.final_output), title="Final Crew Output Result", border_style="green"))
         console.print(f"Total Steps: {len(res.steps)} | Total Tokens: {res.total_tokens} | Time: {res.elapsed_seconds:.1f}s")
     else:
         console.print(f"\n[red]Crew Execution Ended with Status: {res.status}[/red]")
-        console.print(Panel(res.final_output, title="Failure Details", border_style="red"))
+        console.print(Panel(Text(res.final_output), title="Failure Details", border_style="red"))
 
 @cli.command()
 @click.option("--port", default=8000, help="Port to host the dashboard web server.")
@@ -263,14 +262,14 @@ def watch(command: str) -> None:
     watch_command(command)
 
 @cli.command()
-@click.option("--config", default="memory.yaml", help="Path to config configuration.")
+@click.option("--config", default="memory.yaml", help="Path to the memory configuration file.")
 @click.option("--source", default=None, help="Index specific source key (e.g. 'confluence:IT_DOCS').")
 @click.option("--status", is_flag=True, help="Print indexing summary status table.")
 def index(config: str, source: Optional[str], status: bool) -> None:
     """
     Runs the knowledge indexer to build and store RAG document vectors.
     """
-    index_source(config_dir=".", source=source, show_status=status)
+    index_source(config_dir=".", source=source, show_status=status, memory_file=config)
 
 @cli.command()
 @click.option("--run-id", default=None, help="Replay history of a specific execution ID.")
@@ -301,18 +300,18 @@ def audit(run_id: Optional[str], agent: Optional[str]) -> None:
             status = ev.get("status", "")
             
             table = Table(show_header=False, expand=True)
-            table.add_row("Timestamp", ts)
-            table.add_row("Agent Role", agent_name)
-            table.add_row("Target Task", task)
-            table.add_row("Execution State", status)
-            table.add_row("Used Tool", tool)
-            table.add_row("Arguments", json.dumps(inp))
+            table.add_row("Timestamp", Text(str(ts)))
+            table.add_row("Agent Role", Text(str(agent_name)))
+            table.add_row("Target Task", Text(str(task)))
+            table.add_row("Execution State", Text(str(status)))
+            table.add_row("Used Tool", Text(str(tool)))
+            table.add_row("Arguments", Text(str(json.dumps(inp))))
             
             # Truncate long outcomes
             out_str = str(out)
             if len(out_str) > 400:
                 out_str = out_str[:397] + "..."
-            table.add_row("Tool Output", out_str)
+            table.add_row("Tool Output", Text(str(out_str)))
             
             console.print(Panel(table, title=f"Step Event [{status.upper()}]", border_style="cyan"))
             
@@ -331,15 +330,15 @@ def audit(run_id: Optional[str], agent: Optional[str]) -> None:
             out = ev.get("tool_output", "")
             
             table = Table(show_header=False, expand=True)
-            table.add_row("Timestamp", ts)
-            table.add_row("Workflow Run ID", run)
-            table.add_row("Used Tool", tool)
-            table.add_row("Arguments", json.dumps(inp))
+            table.add_row("Timestamp", Text(str(ts)))
+            table.add_row("Workflow Run ID", Text(str(run)))
+            table.add_row("Used Tool", Text(str(tool)))
+            table.add_row("Arguments", Text(str(json.dumps(inp))))
             
             out_str = str(out)
             if len(out_str) > 200:
                 out_str = out_str[:197] + "..."
-            table.add_row("Response", out_str)
+            table.add_row("Response", Text(str(out_str)))
             
             console.print(Panel(table, border_style="cyan"))
 
@@ -372,7 +371,7 @@ def history(limit: int) -> None:
         tokens = f"{r.get('total_tokens', 0):,}"
         table.add_row(
             r.get("run_id", "")[:10],
-            r.get("crew_name", "Agent Crew"),
+            Text(r.get("crew_name", "Agent Crew")),
             status_style,
             str(r.get("start_time", "")).split(".")[0],
             dur,
@@ -396,23 +395,15 @@ def report(run_id: str, save: bool) -> None:
         console.print(f"[green]Successfully saved execution report to:[/green] [cyan]{path}[/cyan]")
     else:
         report_md = generate_markdown_report(run_id)
-        console.print(Panel(report_md, title=f"Execution Report — Run {run_id}", border_style="cyan"))
+        console.print(Panel(Text(report_md), title=f"Execution Report — Run {run_id}", border_style="cyan"))
 
 @cli.command()
 def deploy() -> None:
     """
-    Deploys the current crew setup to production environment container clusters (Simulated).
+    Simulates a deployment. Nothing is built, uploaded or started.
     """
     console = Console()
-    console.print("[cyan]Deploying crewctl configuration to production Kubernetes Cluster...[/cyan]")
-    time.sleep(0.4)
-    console.print("  [blue]-> Validating YAML configurations... OK[/blue]")
-    time.sleep(0.3)
-    console.print("  [blue]-> Constructing Crew Docker Container Image... OK[/blue]")
-    time.sleep(0.4)
-    console.print("  [blue]-> Deploying Service Pods to cluster namespace... OK[/blue]")
-    time.sleep(0.3)
-    console.print("[green]Deployment completed successfully. Agent Crew is live in cloud orchestrators.[/green]")
+    console.print("[yellow]Simulation only: deployment is not implemented and nothing was deployed.[/yellow]")
 
 if __name__ == "__main__":
     cli()

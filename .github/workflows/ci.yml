@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"  # weekly, to catch newly published vulnerabilities
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --python ${{ matrix.python }}
+      - run: uv run --no-sync pytest
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv export --locked --no-emit-project --all-extras -o audit.txt
+      # Ignored: no fixed version exists, and only ChromaDB's server uses the
+      # affected code, which crewctl never starts. Remove once fixes are out.
+      - run: >
+          uvx pip-audit -r audit.txt --require-hashes --disable-pip
+          --ignore-vuln CVE-2026-45829 --ignore-vuln CVE-2026-45833
+          --ignore-vuln CVE-2026-45831 --ignore-vuln CVE-2026-45830
+          --ignore-vuln CVE-2026-120506 --ignore-vuln CVE-2026-111186
+          --ignore-vuln CVE-2026-111182 --ignore-vuln CVE-2026-111189
+      - run: uvx semgrep scan --metrics=off --error --severity WARNING --severity ERROR --config p/python .
+
+  secrets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read  # to list the commits of a pull request
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"

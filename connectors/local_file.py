@@ -1,43 +1,50 @@
 import os
+from pathlib import Path
 from typing import Any, Dict
 from connectors.base import BaseConnector
 from utils.logger import get_logger
 
 logger = get_logger("connectors.local_file")
 
+# Agents may read documents and their own results, and may only write results.
+# Policies, code, .env and the indexed documents stay out of reach.
+READ_DIRS = ("docs", "output")
+WRITE_DIRS = ("output",)
+
 class LocalFileConnector(BaseConnector):
     """
-    Local File Connector providing tools to read and write local files in the workspace.
+    Reads files in ./docs and ./output, and writes files in ./output.
     """
     def __init__(self, name: str = "local_file", config: Dict[str, Any] = None):
         super().__init__(name, config)
+        self.root = Path(self.config.get("root") or ".").resolve()
 
-    def authenticate(self) -> None:
-        # No authentication needed for local file access
-        pass
+    def _resolve(self, filepath: str, allowed: tuple) -> Path:
+        """Follows '..' and symlinks first, then checks where the path really ends up."""
+        path = (self.root / filepath).resolve()
+        for name in allowed:
+            base = self.root / name
+            if path != base and path.is_relative_to(base):
+                return path
+        folders = ", ".join(f"./{d}" for d in allowed)
+        raise PermissionError(f"'{filepath}' is outside the allowed folders: {folders}")
 
     def read_file(self, filepath: str) -> str:
         """
-        Reads the content of a local file in the workspace directory.
+        Reads a text file from the ./docs or ./output folder.
         """
-        logger.info(f"Reading local file: {filepath}")
-        try:
-            if not os.path.exists(filepath):
-                return f"Error: File '{filepath}' does not exist."
-            with open(filepath, "r", encoding="utf-8") as f:
-                return f.read()
-        except Exception as e:
-            return f"Error reading file '{filepath}': {e}"
+        path = self._resolve(filepath, READ_DIRS)
+        logger.info(f"Reading local file: {path}")
+        if not path.is_file():
+            return f"Error: File '{filepath}' does not exist."
+        return path.read_text(encoding="utf-8")
 
     def write_file(self, filepath: str, content: str) -> str:
         """
-        Writes/overwrites content to a local file in the workspace directory.
+        Writes/overwrites a text file in the ./output folder. Needs human approval.
         """
-        logger.info(f"Writing content to local file: {filepath}")
-        try:
-            os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(content)
-            return f"Successfully wrote {len(content)} characters to '{filepath}'."
-        except Exception as e:
-            return f"Error writing file '{filepath}': {e}"
+        path = self._resolve(filepath, WRITE_DIRS)
+        logger.info(f"Writing content to local file: {path}")
+        os.makedirs(path.parent, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return f"Successfully wrote {len(content)} characters to '{filepath}'."

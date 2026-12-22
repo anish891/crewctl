@@ -5,7 +5,7 @@ from typing import List, Dict, Any, Optional
 from urllib.parse import urljoin
 from memory.vector_store import Chunk
 from utils.logger import get_logger
-from security.secrets import get_secret
+from security.secrets import resolve_secret_ref
 
 logger = get_logger("memory.loaders.sharepoint_loader")
 
@@ -21,11 +21,10 @@ def load_sharepoint_folder(
     downloads document payloads, and yields formatted Chunk structures.
     """
     logger.info(f"Indexing SharePoint site '{site}' folder '{folder_path}'")
-    token = auth_token or get_secret("SHAREPOINT_TOKEN")
+    token = resolve_secret_ref(auth_token, "SHAREPOINT_TOKEN")
 
-    # Mock mode fallback for local execution without active credentials
-    if not token or "mock" in site.lower():
-        logger.warning("SHAREPOINT_TOKEN is empty or mock site URL detected. Running SharePoint indexer in mock mode.")
+    if "mock" in site.lower():
+        logger.warning("Mock URL detected. Indexing built-in sample documents.")
         mock_docs = [
             {
                 "id": "sp101",
@@ -41,6 +40,10 @@ def load_sharepoint_folder(
             }
         ]
         return _process_docs(mock_docs, chunk_size, chunk_overlap)
+
+    # Without this check, sample documents or nothing at all would be indexed silently
+    if not token:
+        raise ValueError(f"No access token for {site}. Set SHAREPOINT_TOKEN.")
 
     headers = {
         "Authorization": f"Bearer {token}"
@@ -133,8 +136,7 @@ def load_sharepoint_folder(
                     ))
     except Exception as e:
         logger.error(f"Error loading SharePoint drive records: {str(e)}")
-        # Safe fallback
-        return []
+        raise
 
     return chunks
 

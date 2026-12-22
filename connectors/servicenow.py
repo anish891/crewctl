@@ -1,6 +1,6 @@
 from typing import Any, Dict
 from connectors.base import BaseConnector
-from security.secrets import get_secret
+from security.secrets import get_first_secret, resolve_secret_ref
 from utils.logger import get_logger
 
 logger = get_logger("connectors.servicenow")
@@ -15,8 +15,8 @@ class ServiceNowConnector(BaseConnector):
         self.auth_token = None
 
     def authenticate(self) -> None:
-        self.instance_url = self.config.get("instance_url") or get_secret("SERVICENOW_URL") or "https://mock-instance.service-now.com"
-        self.auth_token = self.config.get("auth") or get_secret("SERVICENOW_TOKEN")
+        self.instance_url = self.config.get("instance_url") or get_first_secret("SERVICENOW_INSTANCE", "SERVICENOW_URL") or "https://mock-instance.service-now.com"
+        self.auth_token = resolve_secret_ref(self.config.get("auth"), "SERVICENOW_TOKEN")
         if not self.auth_token:
             logger.warning("No SERVICENOW_TOKEN secret resolved; operating in mock credential mode.")
 

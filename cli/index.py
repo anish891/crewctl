@@ -1,24 +1,31 @@
 import os
-import time
 from typing import Optional
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 from memory.knowledge import KnowledgeMemory, KNOWLEDGE_COLLECTION_ID
 from utils.config import load_settings
 from utils.logger import get_logger
+from security.secrets import configure_backend
 
 logger = get_logger("cli.index")
 
-def index_source(config_dir: str = ".", source: Optional[str] = None, show_status: bool = False) -> None:
+def index_source(config_dir: str = ".", source: Optional[str] = None, show_status: bool = False, memory_file: Optional[str] = None) -> None:
     """
     Triggers indexing pipelines based on command parameters.
     Supports status printouts, single-source filters, and displays interactive progress bars.
     """
     console = Console()
     
+    if memory_file and not os.path.exists(memory_file):
+        console.print(f"[red]Config file not found: {escape(memory_file)}[/red]")
+        return
+    settings = load_settings(config_dir, memory_file)
+    configure_backend(settings.secrets_backend)
+
     # Index into the shared collection that knowledge.search reads from
-    knowledge = KnowledgeMemory(crew_id=KNOWLEDGE_COLLECTION_ID, config_dir=config_dir)
+    knowledge = KnowledgeMemory(crew_id=KNOWLEDGE_COLLECTION_ID, config_dir=config_dir, memory_file=memory_file)
 
     if show_status:
         # Show indexing status manifest
@@ -37,7 +44,6 @@ def index_source(config_dir: str = ".", source: Optional[str] = None, show_statu
         return
 
     # Ingest sources
-    settings = load_settings(config_dir)
     sources = settings.memory.knowledge.sources
 
     if not sources:
@@ -71,23 +77,21 @@ def index_source(config_dir: str = ".", source: Optional[str] = None, show_statu
         for s in sources:
             stype = s.get("type", "unknown")
             sval = s.get("space") or s.get("path") or s.get("site") or "resource"
-            task_id = progress.add_task(f"Ingesting {stype} ({sval})", total=100)
+            label = escape(f"{stype} ({sval})")
+            task_id = progress.add_task(f"Ingesting {label}", total=100)
             
             try:
-                # Animate progress while executing ingestion pipeline
-                for step in range(1, 5):
-                    time.sleep(0.05)
-                    progress.update(task_id, completed=step * 20)
-                
-                # Perform the ingestion
-                single_source_knowledge = KnowledgeMemory(crew_id=KNOWLEDGE_COLLECTION_ID, config_dir=config_dir)
+                single_source_knowledge = KnowledgeMemory(crew_id=KNOWLEDGE_COLLECTION_ID, config_dir=config_dir, memory_file=memory_file)
                 single_source_knowledge.settings.memory.knowledge.sources = [s]
                 # Force re-index if single source is called, otherwise standard incremental checks
                 res = single_source_knowledge.ingest_all(force=(source is not None))
-                
-                progress.update(task_id, completed=100, description=f"[green]Successfully Ingested: {stype} ({sval})[/green]")
+                if res["failed"]:
+                    raise RuntimeError(res["failed"][0])
+
+                outcome = "Unchanged" if res["skipped"] else "Successfully Ingested" if res["indexed"] else "Nothing to index"
+                progress.update(task_id, completed=100, description=f"[green]{outcome}: {label}[/green]")
             except Exception as e:
-                progress.update(task_id, completed=100, description=f"[red]Failed to Index: {stype} ({sval}). Error: {str(e)}[/red]")
+                progress.update(task_id, completed=100, description=f"[red]Failed to Index: {label}. Error: {escape(str(e))}[/red]")
                 logger.error(f"Cli indexing failure for source {stype}: {str(e)}")
 
     console.print("[green]Ingestion operation finalized.[/green]")

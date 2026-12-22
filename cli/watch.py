@@ -1,66 +1,54 @@
+import os
+import signal
 import subprocess
-import threading
 import sys
-import time
-from typing import Dict, Any
-from monitoring.dashboard import run_dashboard
+import tempfile
+from monitoring.dashboard import audit_log_end, run_dashboard
 from utils.logger import get_logger
 
 logger = get_logger("cli.watch")
 
+def _stop(proc: subprocess.Popen) -> None:
+    """Stops the command and everything it started, not only the shell around it."""
+    if proc.poll() is not None:
+        return
+    if os.name == "posix":
+        os.killpg(proc.pid, signal.SIGTERM)
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
 def watch_command(command: str) -> None:
     """
-    Executes a shell command (running a crew script) in a background thread
-    and renders the Rich-based Live Dashboard in the foreground terminal buffer.
-    Handles SIGINT gracefully by terminating the running process.
+    Runs a shell command typed by the user and shows the live dashboard until it
+    ends. Ctrl-C stops the command. Its exit code becomes the exit code of crewctl.
     """
     logger.info(f"Starting watched subprocess: '{command}'")
-    
-    execution_result: Dict[str, Any] = {}
-    
-    def execute_subprocess() -> None:
+    # Taken before the start, so older runs are skipped and no new event is missed
+    start_position = audit_log_end()
+
+    # A file instead of a pipe: a full pipe would block the command
+    with tempfile.TemporaryFile("w+", errors="replace") as output:
+        # shell=True is intended: the command is the user's own, like in a terminal
+        proc = subprocess.Popen(
+            command,
+            shell=True,  # nosemgrep: subprocess-shell-true
+            stdin=subprocess.DEVNULL, stdout=output,
+            stderr=subprocess.STDOUT, start_new_session=os.name == "posix",
+        )
         try:
-            # Execute command using standard shell environments
-            proc = subprocess.Popen(
-                command,
-                shell=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            execution_result["proc"] = proc
-            stdout, stderr = proc.communicate()
-            execution_result["stdout"] = stdout
-            execution_result["stderr"] = stderr
-            execution_result["returncode"] = proc.returncode
-        except Exception as e:
-            execution_result["error"] = str(e)
-            logger.error(f"Failed to start watched command: {str(e)}")
-
-    # Spin up background process
-    bg_thread = threading.Thread(target=execute_subprocess)
-    bg_thread.daemon = True
-    bg_thread.start()
-
-    # Let the process initialize and emit initial startup logs
-    time.sleep(0.6)
-
-    try:
-        # Run live dashboard block in foreground
-        run_dashboard()
-    except KeyboardInterrupt:
-        # If interrupted by user, kill process
-        if "proc" in execution_result:
-            proc_obj = execution_result["proc"]
+            run_dashboard(start_position=start_position, should_stop=lambda: proc.poll() is not None)
+            code = proc.wait()
+        except KeyboardInterrupt:
             logger.info("Watch command terminated by user. Stopping subprocess...")
-            proc_obj.terminate()
-        sys.exit(0)
+            _stop(proc)
+            sys.exit(130)
 
-    bg_thread.join(timeout=3)
-    
-    ret_code = execution_result.get("returncode", 0)
-    if ret_code != 0:
-        sys.stderr.write(f"\n[Watch Error] Command '{command}' exited with return code {ret_code}\n")
-        err_msg = execution_result.get("stderr")
-        if err_msg:
-            sys.stderr.write(f"Details:\n{err_msg}\n")
+        if code != 0:
+            output.seek(0)
+            sys.stderr.write(f"\n[Watch Error] Command '{command}' exited with return code {code}\n")
+            sys.stderr.write(output.read()[-4000:] + "\n")
+            sys.exit(code)

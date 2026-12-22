@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Local dashboard for crewctl agent runs: status, steps, tool calls and results.">
+    <title>crewctl dashboard</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/style.css">
+    <script src="/vendor/marked.js" defer></script>
+    <script src="/vendor/purify.js" defer></script>
+    <script src="/app.js" defer></script>
+</head>
+<body>
+    <a class="skip-link" href="#main">Skip to run details</a>
+
+    <header class="topbar">
+        <div class="brand">
+            <span class="brand-icon" aria-hidden="true">⚡</span>
+            <span class="brand-title">crewctl</span>
+        </div>
+        <p id="status" class="status-message" role="status"></p>
+        <button type="button" class="btn-run" id="btnRun">Run Agent Crew</button>
+    </header>
+
+    <div class="layout">
+        <nav class="sidebar" aria-labelledby="runsHeading">
+            <h2 id="runsHeading">Runs</h2>
+            <ul id="runsList" class="runs-list"></ul>
+        </nav>
+
+        <main id="main" class="main-content" tabindex="-1">
+            <h1 id="runTitle">Select a run</h1>
+            <p id="runSubtitle" class="subtitle">Choose a run from the list, or start a new one.</p>
+            <div id="details" class="details"></div>
+        </main>
+    </div>
+</body>
+</html>

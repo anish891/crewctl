@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 from dataclasses import dataclass, asdict
 from utils.logger import get_logger
+from utils.redact import redact
 
 logger = get_logger("monitoring.tracer")
 
@@ -20,12 +21,12 @@ class StepEvent:
     tokens_out: int
     cost_usd: float
     latency_ms: int
-    status: str   # thinking | tool_call | done | error
+    status: str   # thinking | tool_call | done | denied | error
 
 # Local queue fallback for dashboard if Redis is not running or available
 _local_event_bus: List[str] = []
 
-def publish_step_event(event: StepEvent) -> None:
+def publish_step_event(event: StepEvent, crew_name: Optional[str] = None) -> None:
     """
     Publishes step events to the central audit file, and broadcasts
     to Redis Pub/Sub for the CLI Rich dashboard.
@@ -33,15 +34,17 @@ def publish_step_event(event: StepEvent) -> None:
     # 1. Write to central audit log
     try:
         from monitoring.audit import log_step_event
-        log_step_event(event)
+        log_step_event(event, crew_name)
     except Exception as e:
-        logger.debug(f"Tracer failed to append step to audit log: {str(e)}")
+        logger.error(f"Tracer failed to append step to audit log: {str(e)}")
 
     # 2. Serialize event to JSON
     event_dict = asdict(event)
     if isinstance(event_dict["timestamp"], datetime):
         event_dict["timestamp"] = event_dict["timestamp"].isoformat()
-    event_json = json.dumps(event_dict)
+    if crew_name:
+        event_dict["crew_name"] = crew_name
+    event_json = json.dumps(redact(event_dict), default=str)
 
     # 3. Publish to Redis
     redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")

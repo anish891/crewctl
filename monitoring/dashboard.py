@@ -3,7 +3,7 @@ import sys
 import json
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from rich.live import Live
 from rich.layout import Layout
 from rich.panel import Panel
@@ -124,8 +124,8 @@ def update_body(layout: Layout) -> None:
         t_cost = state.get("cost_usd", 0.0)
         
         table.add_row(
-            agent_display,
-            task_desc,
+            Text(agent_display),
+            Text(task_desc),
             status_text,
             tool_text,
             f"{t_in} / {t_out}",
@@ -135,6 +135,9 @@ def update_body(layout: Layout) -> None:
     layout["body"].update(Panel(table, title="Agent Execution Grid", border_style="blue"))
 
 def process_event_dict(event: Dict[str, Any]) -> None:
+    # Permission checks are not agent steps and carry no run
+    if event.get("event_type") == "rbac_check":
+        return
     # Read overall run id and title
     r_id = event.get("run_id", "Unknown")
     crew_meta["run_id"] = r_id
@@ -147,12 +150,6 @@ def process_event_dict(event: Dict[str, Any]) -> None:
     if event.get("event_type") == "run_lifecycle" or agent == "Orchestrator":
         status_val = event.get("status", "running")
         crew_meta["status"] = status_val
-        if "total_tokens_in" in event:
-            crew_meta["total_tokens_in"] = event["total_tokens_in"]
-        if "total_tokens_out" in event:
-            crew_meta["total_tokens_out"] = event["total_tokens_out"]
-        if "total_cost_usd" in event:
-            crew_meta["total_cost"] = event["total_cost_usd"]
         return
 
     # Track specific agent execution blocks
@@ -192,10 +189,17 @@ def process_event_dict(event: Dict[str, Any]) -> None:
         crew_meta["total_tokens_out"] += out_t
         crew_meta["total_cost"] += cost
 
-def run_dashboard(run_id: Optional[str] = None) -> None:
+def audit_log_end() -> int:
+    """Current size of the audit log. Pass it to run_dashboard to skip older runs."""
+    from monitoring.audit import get_audit_file_path
+    path = get_audit_file_path()
+    return os.path.getsize(path) if os.path.exists(path) else 0
+
+def run_dashboard(run_id: Optional[str] = None, start_position: int = 0, should_stop: Optional[Callable[[], bool]] = None) -> None:
     """
-    Displays the live board in screen buffer mode.
-    Subscribes to Redis channels and falls back to polling file logs on failure.
+    Displays the live board in screen buffer mode until the run ends or
+    should_stop returns True. Reads events from Redis if it is reachable,
+    otherwise from the audit log, starting at start_position.
     """
     layout = make_layout()
     crew_meta["start_time"] = datetime.now()
@@ -207,7 +211,8 @@ def run_dashboard(run_id: Optional[str] = None) -> None:
     pubsub = None
     try:
         import redis
-        r = redis.from_url(redis_url)
+        r = redis.from_url(redis_url, socket_connect_timeout=1)
+        r.ping()
         pubsub = r.pubsub()
         if run_id:
             pubsub.subscribe(f"crewctl:events:{run_id}")
@@ -217,8 +222,9 @@ def run_dashboard(run_id: Optional[str] = None) -> None:
     except Exception as e:
         logger.debug(f"Redis connection failed. Dashboard operating in file poll mode: {str(e)}")
 
-    last_position = 0
+    last_position = start_position
 
+    stopping = False
     with Live(layout, screen=True, refresh_per_second=2):
         while True:
             # 1. Update views
@@ -231,50 +237,37 @@ def run_dashboard(run_id: Optional[str] = None) -> None:
                 time.sleep(1.5)
                 break
 
-            processed_any = False
+            if should_stop is not None and should_stop():
+                if stopping:
+                    break
+                stopping = True  # one more pass, to show the last events
 
             # 2. Redis fetch
             if pubsub is not None:
                 try:
-                    message = pubsub.get_message(ignore_subscribe_messages=True, timeout=0.01)
-                    if message:
-                        event_data = json.loads(message["data"])
-                        process_event_dict(event_data)
-                        processed_any = True
+                    while message := pubsub.get_message(ignore_subscribe_messages=True, timeout=0.01):
+                        process_event_dict(json.loads(message["data"]))
                 except Exception:
                     pass
 
-            # 3. Fallback: Local thread buffer (if inside same execution framework)
-            if not processed_any:
-                try:
-                    from monitoring.tracer import _local_event_bus
-                    if _local_event_bus:
-                        while _local_event_bus:
-                            msg = _local_event_bus.pop(0)
-                            process_event_dict(json.loads(msg))
-                        processed_any = True
-                except Exception:
-                    pass
-
-            # 4. Fallback: Audit file log polling
-            if not processed_any:
+            # 3. Without Redis, follow the audit log. Never read both: every
+            #    event is in each of them and would be counted twice.
+            else:
                 try:
                     from monitoring.audit import get_audit_file_path
                     audit_path = get_audit_file_path()
                     if os.path.exists(audit_path):
-                        with open(audit_path, "r", encoding="utf-8") as f:
+                        with open(audit_path, "rb") as f:
                             f.seek(last_position)
-                            lines = f.readlines()
-                            last_position = f.tell()
-                            
-                            for line in lines:
-                                if not line.strip():
-                                    continue
-                                record = json.loads(line)
+                            for raw in f:
+                                if not raw.endswith(b"\n"):
+                                    break  # still being written, read it next time
+                                last_position += len(raw)
+                                record = json.loads(raw)
                                 if run_id and record.get("run_id") != run_id:
                                     continue
                                 process_event_dict(record)
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug(f"Could not read audit log: {e}")
 
             time.sleep(0.2)

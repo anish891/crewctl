@@ -216,7 +216,6 @@ You can customize the `.yaml` files in the root folder using any text editor:
       tools:
         - web_search.search
         - web_search.scrape_page
-        - knowledge.search
     ```
 3.  **`tasks.yaml`**: Define the concrete sequence of tasks, matching agents to actions, specifying expected outputs, and creating execution dependencies.
     ```yaml
@@ -229,11 +228,10 @@ You can customize the `.yaml` files in the root folder using any text editor:
 4.  **`rbac.yaml`**: Role-Based Access Control list. You must authorize which agent roles are allowed to run which tool/connector methods.
     ```yaml
     roles:
-      lead_researcher:
+      lead_web_research_analyst:   # the agent's role, not its key in agents.yaml
         allowed_tools:
           - web_search.search
           - web_search.scrape_page
-          - knowledge.search
     ```
 5.  **`memory.yaml`**: Configure documents (PDFs, Confluence pages, SharePoint directories) to be indexed for RAG retrieval.
 
@@ -268,16 +266,19 @@ The framework enforces security policies across three execution layers via `secu
    └──────────────────────┘      └──────────────────────┘      └──────────────────────┘
 ```
 
-1. **Input Guardrails (`validate_and_sanitize_input`)**:
-   - **PII Redaction**: Automatically anonymizes SSNs, credit cards, emails, and phone numbers in prompts (`[SSN_REDACTED]`, `[EMAIL_REDACTED]`).
-   - **Prompt Injection Defense**: Blocks system prompt overrides, instruction resets, and jailbreak attempts before reaching LLMs.
+1. **Input Guardrails (`validate_and_sanitize_input`, `wrap_untrusted`)**:
+   - **PII Redaction**: Masks SSNs and credit card numbers in task descriptions. Emails and phone numbers are kept, because tasks often need them (for example as a recipient).
+   - **Prompt Injection**: Web pages, search results, documents and earlier task outputs are marked as untrusted data, and known attack phrases are removed. This reduces the risk but cannot rule it out, so **do not give an agent that reads the web any file or write tools**.
 
-2. **Runtime & Tool Guardrails (`enforce_tool_guardrail`)**:
-   - **Role-Based Access Control**: Enforces tool authorizations configured in `rbac.yaml`.
-   - **Human-in-the-Loop (HITL)**: Prompts for supervisor authorization before executing high-risk tools (e.g. `sap.release_payment`, `outlook.send_email`).
+2. **Runtime & Tool Guardrails (`run_guarded` in `connectors/base.py`)**:
+   - **Role-Based Access Control**: Every tool call is checked against `rbac.yaml`. A missing or invalid file, or an unlisted role, denies the call.
+   - **Human-in-the-Loop (HITL)**: Every tool that is not read-only asks for approval in the terminal. Tools count as read-only if their method name starts with `get_`, `read_`, `list_`, `search` or `scrape_`. Without a terminal, the call is denied.
+   - **File access**: `local_file` reads from `./docs` and `./output` and writes only to `./output`.
+   - **Web access**: `web_search.scrape_page` only connects to public internet addresses.
 
-3. **Output Guardrails (`sanitize_output`)**:
-   - **Secret Masking**: Redacts API keys, Bearer tokens, private keys, and database connection strings from final responses.
+3. **Output Guardrails (`sanitize_output`, `utils/redact.py`)**:
+   - **Secret Masking**: Redacts API keys, Bearer tokens, private keys, and database connection strings from final responses, logs and stored run history.
+   - **PII Redaction**: Masks SSNs, card numbers, emails and phone numbers in the final response.
 
 4. **Pure Input & Output Token Tracing (`count_tokens`)**:
    - Accurately counts input tokens (`tokens_in`) and output tokens (`tokens_out`) using `tiktoken` (cl100k_base).
@@ -298,9 +299,9 @@ Here is a full breakdown of the `crewctl` CLI utilities at your disposal:
 | `crewctl history` | Displays persistent SQLite run history in a formatted terminal table. | `crewctl history` or `crewctl history --limit 10` |
 | `crewctl report` | Generates a structured Markdown execution report for a run ID. | `crewctl report <run_id>` or `crewctl report <run_id> --save` |
 | `crewctl audit` | Replays the execution events or logs of past runs/agent tool calls. | `crewctl audit --run-id <run_id>` or `crewctl audit --agent lead_researcher` |
-| `crewctl ui` | Launches a local Web UI dashboard to browse past runs, task status, execution logs, and token usage metrics. | `crewctl ui --port 8000` |
+| `crewctl ui` | Launches a Web UI dashboard, reachable only from this computer, to browse past runs, task status, execution logs, and token usage metrics. | `crewctl ui --port 8000` |
 | `crewctl watch` | Monitor an external execution script and stream its logs. | `crewctl watch "python my_crew.py"` |
-| `crewctl deploy` | Simulates a containerized Kubernetes deployment (Demo mode). | `crewctl deploy` |
+| `crewctl deploy` | Placeholder. Deployment is not implemented. | `crewctl deploy` |
 
 ---
 
@@ -340,7 +341,7 @@ Here are common issues developers and analysts face during initial setup:
     *   *Cause:* The environment variables are not correctly exported.
     *   *Fix:* Export keys in the same terminal session you are running `crewctl` in, or verify they are loaded. Ensure you aren't enclosing values in spaces or unnecessary quotes.
 *   **`Tool not permitted`**
-    *   *Cause:* The agent is trying to execute a tool connector that is not permitted for its role in [rbac.yaml](file:///Users/anishtejwani/Desktop/projects/enterprise-agent/rbac.yaml).
+    *   *Cause:* The agent is trying to execute a tool connector that is not permitted for its role in [rbac.yaml](rbac.yaml).
     *   *Fix:* Under the matching role in `rbac.yaml`, add the requested tool to the `allowed_tools` list (e.g., `- mytool.my_method`).
 *   **Vector DB / ChromaDB Errors on first Run**
     *   *Cause:* The vector store hasn't been built yet.
@@ -354,7 +355,7 @@ Here are common issues developers and analysts face during initial setup:
 You can easily extend the orchestrator with custom tools or third-party APIs. Follow these steps to build and register a new connector:
 
 1. **Create the Connector Class:**
-   Create a new Python file in the `connectors/` directory (e.g., `connectors/mytool.py`) and subclass `BaseConnector` from [connectors/base.py](file:///Users/anishtejwani/Desktop/projects/enterprise-agent/connectors/base.py). Each public method in the class automatically becomes a callable tool for your agents:
+   Create a new Python file in the `connectors/` directory (e.g., `connectors/mytool.py`) and subclass `BaseConnector` from [connectors/base.py](connectors/base.py). Each public method in the class automatically becomes a callable tool for your agents:
    ```python
    from connectors.base import BaseConnector
 
@@ -368,7 +369,7 @@ You can easily extend the orchestrator with custom tools or third-party APIs. Fo
    ```
 
 2. **Register the Connector:**
-   Add your new connector to `CONNECTOR_MAP` in [runtime/orchestrator.py](file:///Users/anishtejwani/Desktop/projects/enterprise-agent/runtime/orchestrator.py):
+   Add your new connector to `CONNECTOR_MAP` in [runtime/orchestrator.py](runtime/orchestrator.py):
    ```python
    from connectors.mytool import MyToolConnector
 
@@ -393,6 +394,22 @@ You can easily extend the orchestrator with custom tools or third-party APIs. Fo
    tools:
      - mytool.my_method
    ```
+
+## 🧪 Development
+
+```bash
+uv sync --all-extras
+```
+```bash
+uv run pytest
+```
+
+`uv.lock` pins every dependency. After changing `pyproject.toml`, run `uv lock` and refresh `requirements.txt`:
+```bash
+uv export --no-emit-project --no-dev --no-hashes -o requirements.txt
+```
+
+Never run ChromaDB's own server (`chroma run`) on a network: several server vulnerabilities have no fix yet. `crewctl` uses the embedded client and does not start it.
 
 ## Author
 

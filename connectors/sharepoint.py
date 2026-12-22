@@ -1,6 +1,6 @@
 from typing import Any, Dict
 from connectors.base import BaseConnector
-from security.secrets import get_secret
+from security.secrets import get_first_secret, resolve_secret_ref
 from utils.logger import get_logger
 
 logger = get_logger("connectors.sharepoint")
@@ -15,8 +15,8 @@ class SharePointConnector(BaseConnector):
         self.client_secret = None
 
     def authenticate(self) -> None:
-        self.site_url = self.config.get("site_url") or get_secret("SHAREPOINT_SITE_URL") or "https://mock-company.sharepoint.com"
-        self.client_secret = self.config.get("auth") or get_secret("SHAREPOINT_TOKEN")
+        self.site_url = self.config.get("site_url") or get_first_secret("SHAREPOINT_SITE_URL") or "https://mock-company.sharepoint.com"
+        self.client_secret = resolve_secret_ref(self.config.get("auth"), "SHAREPOINT_TOKEN")
         if not self.client_secret:
             logger.warning("No SHAREPOINT_TOKEN secret resolved; operating in mock credential mode.")
 
